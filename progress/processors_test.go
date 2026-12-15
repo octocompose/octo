@@ -47,30 +47,36 @@ func TestPlainDeduplicatesAndPrints(t *testing.T) {
 	}, "\n"), buf.String())
 }
 
-func TestJSONEmitsValidNDJSON(t *testing.T) {
+func TestJSONEmitsDockerComposeSchemaAndStreams(t *testing.T) {
 	var buf bytes.Buffer
 	p := JSON(&buf)
 	p.Start(context.Background(), "upgrade")
-	p.On(Event{ID: "pdns", Text: "Rendering", Status: Working, Current: 1, Total: 4})
+	p.On(Event{ID: "pdns", ParentID: "stack", Text: "Rendering", Status: Working, Current: 1, Total: 4})
 	p.Print(LevelWarn, "check admin settings")
 	p.Done(true)
 
 	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
 	require.Len(t, lines, 2)
 
-	var ev jsonEventRecord
+	var ev jsonMessage
 	require.NoError(t, json.Unmarshal([]byte(lines[0]), &ev))
-	require.Equal(t, "event", ev.Type)
 	require.Equal(t, "pdns", ev.ID)
-	require.Equal(t, "working", ev.Status)
-	require.NotNil(t, ev.Percent)
-	require.Equal(t, 25, *ev.Percent)
+	require.Equal(t, "stack", ev.ParentID)
+	require.Equal(t, "Working", ev.Status)
+	require.Equal(t, 25, ev.Percent)
 
 	var lg jsonLogRecord
 	require.NoError(t, json.Unmarshal([]byte(lines[1]), &lg))
-	require.Equal(t, "log", lg.Type)
 	require.Equal(t, "warn", lg.Level)
 	require.Equal(t, "check admin settings", lg.Message)
+
+	// Round-trip via StreamJSON with fallback parentID and non-JSON warning line.
+	var dst bytes.Buffer
+	plain := Plain(&dst)
+	sw := StreamJSON(plain, "upgrade/step")
+	_, err := sw.Write([]byte(`{"id":"Container web","status":"Working","text":"Starting"}` + "\nplain warning line\n"))
+	require.NoError(t, err)
+	require.Equal(t, "Container web Starting\nplain warning line\n", dst.String())
 }
 
 func TestQuietSilencesProgressAndInfoPreservesWarnings(t *testing.T) {
