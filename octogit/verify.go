@@ -1,0 +1,502 @@
+package octogit
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/base64"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+)
+
+type sshSigBlob struct {
+	Version       uint32
+	PublicKey     []byte
+	Namespace     string
+	Reserved      string
+	HashAlgorithm string
+	Signature     []byte
+}
+
+type sshSigSignedData struct {
+	Namespace     string
+	Reserved      string
+	HashAlgorithm string
+	Hash          []byte
+}
+
+// Verify checks newRev in cfg.Dir from genesis (oldRev == "" or zero SHA) or
+// incrementally over oldRev..newRev (requiring cfg.Pin) and returns the verified state.
+func Verify(ctx context.Context, cfg Config, oldRev, newRev string) (Result, error) {
+	err := ctx.Err()
+	if err != nil {
+		return Result{}, err
+	}
+	repo, err := openRepo(cfg.Dir)
+	if err != nil {
+		return Result{}, err
+	}
+
+	signingSub := prefixPath(cfg.Prefix, signingDir)
+	storePaths := []string{signingSub, prefixPath(cfg.Prefix, aclFile)}
+
+	var activeKeys Keys
+	var parentTime time.Time
+	var chain []gitCommitInfo
+	var lastVerified Commit
+
+	if isZeroRev(oldRev) {
+		chain, err = firstParentChain(ctx, repo, "", newRev)
+		if err != nil {
+			return Result{}, err
+		}
+		if len(chain) == 0 {
+			return Result{}, fmt.Errorf("%w: no commits found at %s", ErrNoKeys, newRev)
+		}
+
+		c0 := chain[0]
+		if cfg.Pin != "" {
+			gotPin, err := treeHashAt(repo, c0.sha, signingSub)
+			if err != nil {
+				return Result{}, err
+			}
+			if gotPin != cfg.Pin {
+				return Result{}, fmt.Errorf("%w: commit 0 (%s) signing/ hash %s != %s", ErrPinMismatch, c0.sha, gotPin, cfg.Pin)
+			}
+		}
+
+		files0, err := readTreeFiles(repo, c0.sha, signingSub)
+		if err != nil {
+			return Result{}, err
+		}
+		keys0, err := parseSigningFiles(files0)
+		if err != nil {
+			return Result{}, err
+		}
+		if len(keys0) == 0 {
+			return Result{}, fmt.Errorf("%w: commit 0 (%s) defines no keys", ErrNoKeys, c0.sha)
+		}
+
+		verified0, err := verifyCommitAgainstKeys(cfg, c0, mergeKeys(keys0, cfg.Inherited), time.Time{}, true)
+		if err != nil {
+			return Result{}, fmt.Errorf("commit 0 (%s): %w", c0.sha, err)
+		}
+		activeKeys = keys0
+		parentTime = verified0.CommitterTime
+		lastVerified = verified0
+		chain = chain[1:]
+	} else {
+		if cfg.Pin == "" {
+			return Result{}, fmt.Errorf("%w: cfg.Pin is required for incremental verification from %s", ErrPinMismatch, oldRev)
+		}
+		oldPin, err := treeHashAt(repo, oldRev, signingSub)
+		if err != nil {
+			return Result{}, err
+		}
+		if oldPin != cfg.Pin {
+			return Result{}, fmt.Errorf("%w: %s signing/ hash %s != %s", ErrPinMismatch, oldRev, oldPin, cfg.Pin)
+		}
+
+		oldFiles, err := readTreeFiles(repo, oldRev, signingSub)
+		if err != nil {
+			return Result{}, err
+		}
+		activeKeys, err = parseSigningFiles(oldFiles)
+		if err != nil {
+			return Result{}, err
+		}
+		if len(activeKeys) == 0 {
+			return Result{}, fmt.Errorf("%w: %s defines no keys", ErrNoKeys, oldRev)
+		}
+
+		oldInfo, err := readCommitInfo(repo, oldRev)
+		if err != nil {
+			return Result{}, err
+		}
+		parentTime, err = parseCommitterTime(oldInfo.raw)
+		if err != nil {
+			return Result{}, err
+		}
+
+		chain, err = firstParentChain(ctx, repo, oldRev, newRev)
+		if err != nil {
+			return Result{}, err
+		}
+		if len(chain) == 0 {
+			verified, err := verifyCommitAgainstKeys(cfg, oldInfo, mergeKeys(activeKeys, cfg.Inherited), time.Time{}, false)
+			if err != nil {
+				return Result{}, fmt.Errorf("commit %s: %w", oldInfo.sha, err)
+			}
+
+			return Result{Commit: verified, Pin: oldPin, Keys: activeKeys}, nil
+		}
+	}
+
+	for i, c := range chain {
+		err := ctx.Err()
+		if err != nil {
+			return Result{}, err
+		}
+
+		touchesStore, err := commitTouchesPaths(repo, c.sha, storePaths)
+		if err != nil {
+			return Result{}, err
+		}
+		isLast := i == len(chain)-1
+
+		if touchesStore {
+			verified, err := verifyCommitAgainstKeys(cfg, c, mergeKeys(activeKeys, cfg.Inherited), parentTime, true)
+			if err != nil {
+				return Result{}, fmt.Errorf("store edit %s: %w", c.sha, err)
+			}
+
+			nextFiles, err := readTreeFiles(repo, c.sha, signingSub)
+			if err != nil {
+				return Result{}, err
+			}
+			nextKeys, err := parseSigningFiles(nextFiles)
+			if err != nil {
+				return Result{}, err
+			}
+			if len(nextKeys) == 0 {
+				return Result{}, fmt.Errorf("%w: commit %s leaves signing/ empty", ErrNoKeys, c.sha)
+			}
+
+			err = checkMonotonicity(activeKeys, nextKeys, c.sha)
+			if err != nil {
+				return Result{}, err
+			}
+			if !hasActiveMaintainer(mergeKeys(nextKeys, cfg.Inherited), verified.CommitterTime) {
+				return Result{}, fmt.Errorf("%w: commit %s leaves no active maintainer", ErrNoKeys, c.sha)
+			}
+
+			activeKeys = nextKeys
+			parentTime = verified.CommitterTime
+			lastVerified = verified
+			continue
+		}
+
+		if cfg.Skew > 0 || isLast {
+			verified, err := verifyCommitAgainstKeys(cfg, c, mergeKeys(activeKeys, cfg.Inherited), parentTime, false)
+			if err != nil {
+				return Result{}, fmt.Errorf("commit %s: %w", c.sha, err)
+			}
+			parentTime = verified.CommitterTime
+			lastVerified = verified
+		}
+	}
+
+	finalPin, err := treeHashAt(repo, lastVerified.SHA, signingSub)
+	if err != nil {
+		return Result{}, err
+	}
+
+	return Result{
+		Commit: lastVerified,
+		Pin:    finalPin,
+		Keys:   activeKeys,
+	}, nil
+}
+
+// VerifySignature checks only the SSH commit signature of rev without consulting signing/.
+func VerifySignature(ctx context.Context, cfg Config, rev string) (Commit, error) {
+	err := ctx.Err()
+	if err != nil {
+		return Commit{}, err
+	}
+	repo, err := openRepo(cfg.Dir)
+	if err != nil {
+		return Commit{}, err
+	}
+	info, err := readCommitInfo(repo, rev)
+	if err != nil {
+		return Commit{}, err
+	}
+
+	pubKey, committerTime, err := verifyRawCommitSignature(info.raw)
+	if err != nil {
+		return Commit{}, fmt.Errorf("commit %s: %w", info.sha, err)
+	}
+
+	return Commit{
+		SHA:           info.sha,
+		Fingerprint:   ssh.FingerprintSHA256(pubKey),
+		CommitterTime: committerTime,
+	}, nil
+}
+
+func verifyCommitAgainstKeys(cfg Config, info gitCommitInfo, keys Keys, parentTime time.Time, requireMaintainer bool) (Commit, error) {
+	if len(keys) == 0 {
+		return Commit{}, ErrNoKeys
+	}
+
+	pubKey, committerTime, err := verifyRawCommitSignature(info.raw)
+	if err != nil {
+		return Commit{}, err
+	}
+
+	if cfg.Skew > 0 {
+		diff := cfg.now().Sub(committerTime)
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff > cfg.Skew {
+			return Commit{}, fmt.Errorf("%w: commit time %s differs by %s (limit %s)",
+				ErrTimestampSkew, committerTime.Format(time.RFC3339), diff.Truncate(time.Second), cfg.Skew)
+		}
+	}
+
+	fp := ssh.FingerprintSHA256(pubKey)
+	var matched *Key
+	var sawRevoked bool
+	for i := range keys {
+		k := &keys[i]
+		if k.Fingerprint != fp {
+			continue
+		}
+		if k.Role != "maintainer" && k.Role != "signer" {
+			continue
+		}
+		// Anti-backdating: once a key is expired/revoked at parentTime, no
+		// descendant commit signed by it is valid regardless of claimed time.
+		if k.Revoked(committerTime) || (!parentTime.IsZero() && k.Revoked(parentTime)) {
+			sawRevoked = true
+			continue
+		}
+		if matched == nil || (matched.Role != "maintainer" && k.Role == "maintainer") {
+			matched = k
+		}
+	}
+
+	if matched == nil {
+		if sawRevoked {
+			return Commit{}, fmt.Errorf("%w: %s", ErrRevokedSigner, fp)
+		}
+
+		return Commit{}, fmt.Errorf("%w: %s", ErrUntrustedSigner, fp)
+	}
+
+	if requireMaintainer && matched.Role != "maintainer" {
+		return Commit{}, fmt.Errorf("%w: %s has role %q", ErrUnauthorizedStoreEdit, fp, matched.Role)
+	}
+
+	return Commit{
+		SHA:           info.sha,
+		Fingerprint:   fp,
+		Role:          matched.Role,
+		UUID:          matched.UUID,
+		CommitterTime: committerTime,
+	}, nil
+}
+
+func checkMonotonicity(prev Keys, next Keys, sha string) error {
+	nextByRef := make(map[KeyRef]Key, len(next))
+	for _, k := range next {
+		nextByRef[k.Ref()] = k
+	}
+
+	for _, pk := range prev {
+		nk, ok := nextByRef[pk.Ref()]
+		if !ok {
+			return fmt.Errorf("%w: key %s/%s/%d removed at %s", ErrInvalidRevocation, pk.Role, pk.UUID, pk.Version, sha)
+		}
+		if nk.Fingerprint != pk.Fingerprint {
+			return fmt.Errorf("%w: key %s/%s/%d fingerprint changed at %s", ErrInvalidRevocation, pk.Role, pk.UUID, pk.Version, sha)
+		}
+		if !pk.Expiry.IsZero() {
+			if nk.Expiry.IsZero() {
+				return fmt.Errorf("%w: revoked key %s/%s/%d reactivated at %s", ErrInvalidRevocation, pk.Role, pk.UUID, pk.Version, sha)
+			}
+			if nk.Expiry.After(pk.Expiry) {
+				return fmt.Errorf("%w: key %s/%s/%d expiry moved forward at %s", ErrInvalidRevocation, pk.Role, pk.UUID, pk.Version, sha)
+			}
+		}
+	}
+
+	return nil
+}
+
+func hasActiveMaintainer(keys Keys, at time.Time) bool {
+	for _, k := range keys {
+		if k.Role == "maintainer" && !k.Revoked(at) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func mergeKeys(local Keys, inherited Keys) Keys {
+	if len(inherited) == 0 {
+		return local
+	}
+	if len(local) == 0 {
+		return inherited
+	}
+	out := make(Keys, 0, len(local)+len(inherited))
+	out = append(out, local...)
+	out = append(out, inherited...)
+
+	return out
+}
+
+func verifyRawCommitSignature(raw []byte) (ssh.PublicKey, time.Time, error) {
+	committerTime, err := parseCommitterTime(raw)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+
+	payload, armoredSig, err := splitCommitSignature(raw)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+
+	sigBytes, err := decodeArmoredSSHSig(armoredSig)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+
+	const magic = "SSHSIG"
+	if len(sigBytes) < len(magic) || string(sigBytes[:len(magic)]) != magic {
+		return nil, time.Time{}, fmt.Errorf("%w: missing SSHSIG magic preamble", ErrInvalidSignature)
+	}
+
+	var blob sshSigBlob
+	err = ssh.Unmarshal(sigBytes[len(magic):], &blob)
+	if err != nil {
+		return nil, time.Time{}, fmt.Errorf("%w: unmarshaling SSHSIG blob: %w", ErrInvalidSignature, err)
+	}
+	if blob.Version != 1 {
+		return nil, time.Time{}, fmt.Errorf("%w: unsupported SSHSIG version %d", ErrInvalidSignature, blob.Version)
+	}
+	if blob.Namespace != "git" {
+		return nil, time.Time{}, fmt.Errorf("%w: unexpected SSHSIG namespace %q", ErrInvalidSignature, blob.Namespace)
+	}
+
+	pubKey, err := ssh.ParsePublicKey(blob.PublicKey)
+	if err != nil {
+		return nil, time.Time{}, fmt.Errorf("%w: parsing signing public key: %w", ErrInvalidSignature, err)
+	}
+
+	var sig ssh.Signature
+	err = ssh.Unmarshal(blob.Signature, &sig)
+	if err != nil {
+		return nil, time.Time{}, fmt.Errorf("%w: unmarshaling signature: %w", ErrInvalidSignature, err)
+	}
+
+	var digest []byte
+	switch blob.HashAlgorithm {
+	case "sha256":
+		sum := sha256.Sum256(payload)
+		digest = sum[:]
+	case "sha512":
+		sum := sha512.Sum512(payload)
+		digest = sum[:]
+	default:
+		return nil, time.Time{}, fmt.Errorf("%w: unsupported hash algorithm %q", ErrInvalidSignature, blob.HashAlgorithm)
+	}
+
+	signed := append([]byte(magic), ssh.Marshal(sshSigSignedData{
+		Namespace:     blob.Namespace,
+		Reserved:      blob.Reserved,
+		HashAlgorithm: blob.HashAlgorithm,
+		Hash:          digest,
+	})...)
+
+	err = pubKey.Verify(signed, &sig)
+	if err != nil {
+		return nil, time.Time{}, fmt.Errorf("%w: signature verification failed: %w", ErrInvalidSignature, err)
+	}
+
+	return pubKey, committerTime, nil
+}
+
+func parseCommitterTime(raw []byte) (time.Time, error) {
+	headerBytes, _, _ := bytes.Cut(raw, []byte("\n\n"))
+	for _, line := range strings.Split(string(headerBytes), "\n") {
+		if !strings.HasPrefix(line, "committer ") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			return time.Time{}, fmt.Errorf("%w: malformed committer header", ErrInvalidSignature)
+		}
+		unixSec, err := strconv.ParseInt(fields[len(fields)-2], 10, 64)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("%w: parsing committer timestamp: %w", ErrInvalidSignature, err)
+		}
+
+		return time.Unix(unixSec, 0).UTC(), nil
+	}
+
+	return time.Time{}, fmt.Errorf("%w: missing committer header", ErrInvalidSignature)
+}
+
+func splitCommitSignature(raw []byte) ([]byte, string, error) {
+	headerBytes, bodyBytes, hasBody := bytes.Cut(raw, []byte("\n\n"))
+	lines := strings.Split(string(headerBytes), "\n")
+
+	var payloadLines []string
+	var sigLines []string
+	inSig := false
+	foundSig := false
+
+	for _, line := range lines {
+		if inSig {
+			if strings.HasPrefix(line, " ") {
+				sigLines = append(sigLines, line[1:])
+				continue
+			}
+			inSig = false
+		}
+
+		if strings.HasPrefix(line, "gpgsig ") {
+			inSig = true
+			foundSig = true
+			sigLines = append(sigLines, strings.TrimPrefix(line, "gpgsig "))
+			continue
+		}
+
+		payloadLines = append(payloadLines, line)
+	}
+
+	if !foundSig {
+		return nil, "", ErrUnsignedCommit
+	}
+
+	var payload bytes.Buffer
+	payload.WriteString(strings.Join(payloadLines, "\n"))
+	if hasBody {
+		payload.WriteString("\n\n")
+		payload.Write(bodyBytes)
+	}
+
+	return payload.Bytes(), strings.Join(sigLines, "\n"), nil
+}
+
+func decodeArmoredSSHSig(armored string) ([]byte, error) {
+	const beginHeader = "-----BEGIN SSH SIGNATURE-----"
+	const endHeader = "-----END SSH SIGNATURE-----"
+
+	lines := strings.Split(strings.TrimSpace(armored), "\n")
+	if len(lines) < 3 || strings.TrimSpace(lines[0]) != beginHeader || strings.TrimSpace(lines[len(lines)-1]) != endHeader {
+		return nil, fmt.Errorf("%w: signature is not an SSH SIGNATURE armor block", ErrInvalidSignature)
+	}
+
+	var b64 strings.Builder
+	for _, line := range lines[1 : len(lines)-1] {
+		b64.WriteString(strings.TrimSpace(line))
+	}
+
+	decoded, err := base64.StdEncoding.DecodeString(b64.String())
+	if err != nil {
+		return nil, fmt.Errorf("%w: decoding base64 signature: %w", ErrInvalidSignature, err)
+	}
+
+	return decoded, nil
+}

@@ -1,0 +1,7 @@
+.env
+dist/
+.vscode/
+*.test
+coverage.out
+work/
+AGENTS.local.md

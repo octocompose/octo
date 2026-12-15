@@ -1,0 +1,381 @@
+package octogit
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha512"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"path"
+	"slices"
+	"strings"
+
+	git "github.com/go-git/go-git/v6"
+	"github.com/go-git/go-git/v6/plumbing"
+	"github.com/go-git/go-git/v6/plumbing/object"
+	"golang.org/x/crypto/ssh"
+)
+
+type gitCommitInfo struct {
+	sha     string
+	parents []string
+	raw     []byte
+}
+
+func openRepo(dir string) (*git.Repository, error) {
+	if dir == "" {
+		return nil, fmt.Errorf("repository directory is required")
+	}
+	repo, err := git.PlainOpen(dir)
+	if err != nil {
+		return nil, fmt.Errorf("opening repository %s: %w", dir, err)
+	}
+
+	return repo, nil
+}
+
+func resolveCommit(repo *git.Repository, rev string) (*object.Commit, error) {
+	if rev == "" {
+		return nil, fmt.Errorf("empty revision")
+	}
+	h, err := repo.ResolveRevision(plumbing.Revision(rev))
+	if err != nil {
+		h, err = repo.ResolveRevision(plumbing.Revision(rev + "^{commit}"))
+		if err != nil {
+			return nil, fmt.Errorf("resolving %s: %w", rev, err)
+		}
+	}
+	c, err := repo.CommitObject(*h)
+	if err != nil {
+		return nil, fmt.Errorf("reading commit %s: %w", rev, err)
+	}
+
+	return c, nil
+}
+
+func rawCommitBytes(repo *git.Repository, hash plumbing.Hash) ([]byte, error) {
+	obj, err := repo.Storer.EncodedObject(plumbing.CommitObject, hash)
+	if err != nil {
+		return nil, fmt.Errorf("reading raw commit %s: %w", hash, err)
+	}
+	r, err := obj.Reader()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = r.Close() }()
+
+	return io.ReadAll(r)
+}
+
+func readCommitInfo(repo *git.Repository, rev string) (gitCommitInfo, error) {
+	c, err := resolveCommit(repo, rev)
+	if err != nil {
+		return gitCommitInfo{}, err
+	}
+	raw, err := rawCommitBytes(repo, c.Hash)
+	if err != nil {
+		return gitCommitInfo{}, err
+	}
+	parents := make([]string, len(c.ParentHashes))
+	for i, p := range c.ParentHashes {
+		parents[i] = p.String()
+	}
+
+	return gitCommitInfo{
+		sha:     c.Hash.String(),
+		parents: parents,
+		raw:     raw,
+	}, nil
+}
+
+// firstParentChain returns oldest-first commits along the first-parent chain.
+// When oldRev is "" or zeroSHA, returns [commit0, ..., newRev].
+// When oldRev is non-empty, verifies oldRev is an ancestor of newRev and
+// returns (oldRev, ..., newRev].
+func firstParentChain(ctx context.Context, repo *git.Repository, oldRev, newRev string) ([]gitCommitInfo, error) {
+	newCommit, err := resolveCommit(repo, newRev)
+	if err != nil {
+		return nil, err
+	}
+
+	var stopHash plumbing.Hash
+	hasOld := !isZeroRev(oldRev)
+	if hasOld {
+		oldCommit, err := resolveCommit(repo, oldRev)
+		if err != nil {
+			return nil, err
+		}
+		if oldCommit.Hash == newCommit.Hash {
+			return nil, nil
+		}
+		anc, err := oldCommit.IsAncestor(newCommit)
+		if err != nil {
+			return nil, fmt.Errorf("checking ancestry %s..%s: %w", oldRev, newRev, err)
+		}
+		if !anc {
+			return nil, fmt.Errorf("%w: %s is not an ancestor of %s", ErrHistoryRewritten, oldRev, newRev)
+		}
+		stopHash = oldCommit.Hash
+	}
+
+	var chain []gitCommitInfo
+	cur := newCommit
+	for {
+		err := ctx.Err()
+		if err != nil {
+			return nil, err
+		}
+		if hasOld && cur.Hash == stopHash {
+			break
+		}
+
+		raw, err := rawCommitBytes(repo, cur.Hash)
+		if err != nil {
+			return nil, err
+		}
+		parents := make([]string, len(cur.ParentHashes))
+		for i, p := range cur.ParentHashes {
+			parents[i] = p.String()
+		}
+		chain = append(chain, gitCommitInfo{
+			sha:     cur.Hash.String(),
+			parents: parents,
+			raw:     raw,
+		})
+
+		if len(cur.ParentHashes) == 0 {
+			if hasOld {
+				return nil, fmt.Errorf("%w: %s is not on the first-parent chain of %s", ErrHistoryRewritten, oldRev, newRev)
+			}
+			break
+		}
+		next, err := repo.CommitObject(cur.ParentHashes[0])
+		if err != nil {
+			return nil, fmt.Errorf("walking parent %s: %w", cur.ParentHashes[0], err)
+		}
+		cur = next
+	}
+
+	slices.Reverse(chain)
+	return chain, nil
+}
+
+func commitTouchesPaths(repo *git.Repository, sha string, targets []string) (bool, error) {
+	c, err := resolveCommit(repo, sha)
+	if err != nil {
+		return false, err
+	}
+	curTree, err := c.Tree()
+	if err != nil {
+		return false, err
+	}
+
+	var parentTree *object.Tree
+	if len(c.ParentHashes) > 0 {
+		parent, err := repo.CommitObject(c.ParentHashes[0])
+		if err != nil {
+			return false, err
+		}
+		parentTree, err = parent.Tree()
+		if err != nil {
+			return false, err
+		}
+	} else {
+		parentTree = &object.Tree{}
+	}
+
+	changes, err := parentTree.Diff(curTree)
+	if err != nil {
+		return false, fmt.Errorf("diffing commit %s: %w", sha, err)
+	}
+	for _, ch := range changes {
+		for _, p := range []string{ch.From.Name, ch.To.Name} {
+			if p == "" {
+				continue
+			}
+			for _, t := range targets {
+				clean := strings.Trim(t, "/")
+				if p == clean || strings.HasPrefix(p, clean+"/") {
+					return true, nil
+				}
+			}
+		}
+	}
+
+	return false, nil
+}
+
+func readTreeFiles(repo *git.Repository, rev string, subPath string) (map[string][]byte, error) {
+	c, err := resolveCommit(repo, rev)
+	if err != nil {
+		return nil, err
+	}
+	root, err := c.Tree()
+	if err != nil {
+		return nil, err
+	}
+
+	target := root
+	cleanSub := strings.Trim(subPath, "/")
+	if cleanSub != "" {
+		sub, err := root.Tree(cleanSub)
+		if err != nil {
+			if errors.Is(err, object.ErrDirectoryNotFound) {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("reading tree %s at %s: %w", cleanSub, rev, err)
+		}
+		target = sub
+	}
+
+	files := make(map[string][]byte)
+	err = target.Files().ForEach(func(f *object.File) error {
+		r, err := f.Reader()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = r.Close() }()
+
+		data, err := io.ReadAll(r)
+		if err != nil {
+			return err
+		}
+		files[path.Clean(f.Name)] = data
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return files, nil
+}
+
+func treeHashAt(repo *git.Repository, rev string, subPath string) (Hash, error) {
+	c, err := resolveCommit(repo, rev)
+	if err != nil {
+		return "", err
+	}
+	root, err := c.Tree()
+	if err != nil {
+		return "", err
+	}
+	cleanSub := strings.Trim(subPath, "/")
+	if cleanSub == "" {
+		return Hash(root.Hash.String()), nil
+	}
+	entry, err := root.FindEntry(cleanSub)
+	if err != nil {
+		if errors.Is(err, object.ErrEntryNotFound) || errors.Is(err, object.ErrDirectoryNotFound) {
+			return "", fmt.Errorf("%w: %s not found at %s", ErrNoKeys, cleanSub, rev)
+		}
+		return "", fmt.Errorf("finding tree %s at %s: %w", cleanSub, rev, err)
+	}
+
+	return Hash(entry.Hash.String()), nil
+}
+
+// CommitSigned stages the working tree and creates an SSH-signed commit, returning its SHA.
+func CommitSigned(ctx context.Context, cfg Config, signer ssh.Signer, author Author, msg string, parents ...string) (string, error) {
+	err := ctx.Err()
+	if err != nil {
+		return "", err
+	}
+	if signer == nil {
+		return "", fmt.Errorf("SSH signer is required")
+	}
+
+	repo, err := openRepo(cfg.Dir)
+	if err != nil {
+		return "", err
+	}
+	wt, err := repo.Worktree()
+	if err != nil {
+		return "", fmt.Errorf("opening worktree %s: %w", cfg.Dir, err)
+	}
+
+	err = wt.AddWithOptions(&git.AddOptions{All: true})
+	if err != nil {
+		return "", fmt.Errorf("staging working tree: %w", err)
+	}
+
+	when := author.When
+	if when.IsZero() {
+		when = cfg.now()
+	}
+	sig := &object.Signature{
+		Name:  author.Name,
+		Email: author.Email,
+		When:  when.UTC(),
+	}
+
+	var parentHashes []plumbing.Hash
+	for _, p := range parents {
+		c, err := resolveCommit(repo, p)
+		if err != nil {
+			return "", err
+		}
+		parentHashes = append(parentHashes, c.Hash)
+	}
+
+	hash, err := wt.Commit(msg, &git.CommitOptions{
+		Author:            sig,
+		Committer:         sig,
+		Parents:           parentHashes,
+		AllowEmptyCommits: true,
+		Signer:            sshCommitSigner{signer: signer},
+	})
+	if err != nil {
+		return "", fmt.Errorf("creating signed commit: %w", err)
+	}
+
+	return hash.String(), nil
+}
+
+type sshCommitSigner struct {
+	signer ssh.Signer
+}
+
+func (s sshCommitSigner) Sign(_ context.Context, message io.Reader) ([]byte, error) {
+	payload, err := io.ReadAll(message)
+	if err != nil {
+		return nil, err
+	}
+
+	const magic = "SSHSIG"
+	const hashAlg = "sha512"
+	sum := sha512.Sum512(payload)
+
+	toSign := append([]byte(magic), ssh.Marshal(sshSigSignedData{
+		Namespace:     "git",
+		HashAlgorithm: hashAlg,
+		Hash:          sum[:],
+	})...)
+
+	sig, err := s.signer.Sign(rand.Reader, toSign)
+	if err != nil {
+		return nil, fmt.Errorf("signing commit payload: %w", err)
+	}
+
+	blob := append([]byte(magic), ssh.Marshal(sshSigBlob{
+		Version:       1,
+		PublicKey:     s.signer.PublicKey().Marshal(),
+		Namespace:     "git",
+		HashAlgorithm: hashAlg,
+		Signature:     ssh.Marshal(sig),
+	})...)
+
+	encoded := base64.StdEncoding.EncodeToString(blob)
+	var out bytes.Buffer
+	out.WriteString("-----BEGIN SSH SIGNATURE-----\n")
+	for i := 0; i < len(encoded); i += 70 {
+		end := min(i+70, len(encoded))
+		out.WriteString(encoded[i:end])
+		out.WriteByte('\n')
+	}
+	out.WriteString("-----END SSH SIGNATURE-----\n")
+
+	return out.Bytes(), nil
+}
