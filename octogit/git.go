@@ -287,6 +287,12 @@ func CommitSigned(ctx context.Context, cfg Config, signer ssh.Signer, author Aut
 		return "", fmt.Errorf("SSH signer is required")
 	}
 
+	release, err := lockRepo(ctx, cfg.Dir, false)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = release() }()
+
 	repo, err := openRepo(cfg.Dir)
 	if err != nil {
 		return "", err

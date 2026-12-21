@@ -73,6 +73,12 @@ func LoadKeys(ctx context.Context, cfg Config, rev string) (Keys, error) {
 	if err != nil {
 		return nil, err
 	}
+	release, err := lockRepo(ctx, cfg.Dir, true)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = release() }()
+
 	repo, err := openRepo(cfg.Dir)
 	if err != nil {
 		return nil, err
@@ -219,6 +225,12 @@ func LoadDelegations(ctx context.Context, cfg Config, rev string) ([]Delegation,
 	if err != nil {
 		return nil, err
 	}
+	release, err := lockRepo(ctx, cfg.Dir, true)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = release() }()
+
 	repo, err := openRepo(cfg.Dir)
 	if err != nil {
 		return nil, err
@@ -272,6 +284,12 @@ func LoadPinHash(ctx context.Context, cfg Config, rev string) (Hash, error) {
 	if err != nil {
 		return "", err
 	}
+	release, err := lockRepo(ctx, cfg.Dir, true)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = release() }()
+
 	repo, err := openRepo(cfg.Dir)
 	if err != nil {
 		return "", err
@@ -282,6 +300,16 @@ func LoadPinHash(ctx context.Context, cfg Config, rev string) (Hash, error) {
 
 // AddKey writes a key entry under signing/<role>/<uuid>/<version>/ in the working tree.
 func AddKey(cfg Config, k Key) error {
+	release, err := lockRepoWait(cfg.Dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = release() }()
+
+	return addKey(cfg, k)
+}
+
+func addKey(cfg Config, k Key) error {
 	dir, err := keyDirFS(cfg, k.Ref())
 	if err != nil {
 		return err
@@ -306,13 +334,13 @@ func AddKey(cfg Config, k Key) error {
 		}
 	}
 	if !k.Expiry.IsZero() {
-		err = RevokeKey(cfg, k.Ref(), k.Expiry, k.RevokeReason)
+		err = revokeKey(cfg, k.Ref(), k.Expiry, k.RevokeReason)
 		if err != nil {
 			return err
 		}
 	}
 	if len(k.Scopes) > 0 {
-		err = SetScopes(cfg, k.Ref(), k.Scopes)
+		err = setScopes(cfg, k.Ref(), k.Scopes)
 		if err != nil {
 			return err
 		}
@@ -323,6 +351,16 @@ func AddKey(cfg Config, k Key) error {
 
 // RevokeKey writes expiry (RFC 3339 UTC timestamp and optional reason) for ref in place.
 func RevokeKey(cfg Config, ref KeyRef, at time.Time, reason string) error {
+	release, err := lockRepoWait(cfg.Dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = release() }()
+
+	return revokeKey(cfg, ref, at, reason)
+}
+
+func revokeKey(cfg Config, ref KeyRef, at time.Time, reason string) error {
 	dir, err := keyDirFS(cfg, ref)
 	if err != nil {
 		return err
@@ -348,6 +386,16 @@ func RevokeKey(cfg Config, ref KeyRef, at time.Time, reason string) error {
 
 // SetScopes writes the scopes file for an accessor key entry in the working tree.
 func SetScopes(cfg Config, ref KeyRef, scopes []string) error {
+	release, err := lockRepoWait(cfg.Dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = release() }()
+
+	return setScopes(cfg, ref, scopes)
+}
+
+func setScopes(cfg Config, ref KeyRef, scopes []string) error {
 	dir, err := keyDirFS(cfg, ref)
 	if err != nil {
 		return err

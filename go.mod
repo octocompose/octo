@@ -4,6 +4,7 @@ go 1.26.10
 
 require (
 	github.com/go-git/go-git/v6 v6.0.0-beta.2
+	github.com/gofrs/flock v0.13.2
 	github.com/mattn/go-runewidth v0.0.33
 	github.com/stretchr/testify v1.12.1
 	github.com/urfave/cli/v3 v3.15.2

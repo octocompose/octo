@@ -37,6 +37,12 @@ func Verify(ctx context.Context, cfg Config, oldRev, newRev string) (Result, err
 	if err != nil {
 		return Result{}, err
 	}
+	release, err := lockRepo(ctx, cfg.Dir, true)
+	if err != nil {
+		return Result{}, err
+	}
+	defer func() { _ = release() }()
+
 	repo, err := openRepo(cfg.Dir)
 	if err != nil {
 		return Result{}, err
@@ -209,6 +215,12 @@ func VerifySignature(ctx context.Context, cfg Config, rev string) (Commit, error
 	if err != nil {
 		return Commit{}, err
 	}
+	release, err := lockRepo(ctx, cfg.Dir, true)
+	if err != nil {
+		return Commit{}, err
+	}
+	defer func() { _ = release() }()
+
 	repo, err := openRepo(cfg.Dir)
 	if err != nil {
 		return Commit{}, err

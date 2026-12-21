@@ -14,6 +14,7 @@ import (
 	git "github.com/go-git/go-git/v6"
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/object"
+	"github.com/gofrs/flock"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/ssh"
 
@@ -709,4 +710,52 @@ func TestStoreAndSignatureErrorPaths(t *testing.T) {
 
 	_, err = octogit.VerifySignature(ctx, badCfg, badHash.String())
 	require.ErrorIs(t, err, octogit.ErrInvalidSignature)
+}
+
+func TestRepoLockIsSharedForReadersAndExclusiveForWriters(t *testing.T) {
+	ctx := context.Background()
+	dir := initTestRepo(t)
+	cfg := octogit.Config{Dir: dir}
+	maint := newTestIdentity(t)
+
+	// The same sibling lock octoctl's cache takes for one repo directory.
+	held := flock.New(dir + ".lock")
+	ok, err := held.TryLock()
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	t.Cleanup(func() { _ = held.Unlock() })
+
+	shortCtx, cancelShort := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancelShort()
+
+	_, err = octogit.LoadKeys(shortCtx, cfg, "HEAD")
+	require.ErrorIs(t, err, context.DeadlineExceeded, "a reader waits for an exclusive holder")
+
+	_, err = octogit.CommitSigned(shortCtx, cfg, maint.signer, authorAt(time.Unix(0, 0)), "msg")
+	require.ErrorIs(t, err, context.DeadlineExceeded, "a writer waits for an exclusive holder")
+
+	require.NoError(t, held.Unlock())
+
+	readerCtx, cancelReader := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelReader()
+
+	_, err = octogit.LoadKeys(readerCtx, cfg, "HEAD")
+	require.NotErrorIs(t, err, context.DeadlineExceeded, "the lock is free again")
+
+	// Readers share: two of them run at once instead of queueing.
+	shared := flock.New(dir + ".lock")
+	ok, err = shared.TryRLock()
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	t.Cleanup(func() { _ = shared.Unlock() })
+
+	for range 2 {
+		go func() {
+			_, _ = octogit.LoadKeys(readerCtx, cfg, "HEAD")
+		}()
+	}
+
+	require.FileExists(t, dir+".lock", "the lock file stays beside the repo")
 }
