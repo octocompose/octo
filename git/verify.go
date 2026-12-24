@@ -1,4 +1,4 @@
-package octogit
+package git
 
 import (
 	"bytes"
@@ -13,6 +13,9 @@ import (
 
 	"golang.org/x/crypto/ssh"
 )
+
+// ZeroSHA is the all-zeros object ID git uses for "no commit" (branch creation or deletion).
+const ZeroSHA = "0000000000000000000000000000000000000000"
 
 type sshSigBlob struct {
 	Version       uint32
@@ -48,7 +51,7 @@ func Verify(ctx context.Context, cfg Config, oldRev, newRev string) (Result, err
 		return Result{}, err
 	}
 
-	signingSub := prefixPath(cfg.Prefix, signingDir)
+	signingSub := prefixPath(cfg.Prefix, cfg.signingDirName())
 	storePaths := []string{signingSub, prefixPath(cfg.Prefix, aclFile)}
 
 	var activeKeys Keys
@@ -143,7 +146,7 @@ func Verify(ctx context.Context, cfg Config, oldRev, newRev string) (Result, err
 		}
 	}
 
-	for i, c := range chain {
+	for _, c := range chain {
 		err := ctx.Err()
 		if err != nil {
 			return Result{}, err
@@ -153,7 +156,6 @@ func Verify(ctx context.Context, cfg Config, oldRev, newRev string) (Result, err
 		if err != nil {
 			return Result{}, err
 		}
-		isLast := i == len(chain)-1
 
 		if touchesStore {
 			verified, err := verifyCommitAgainstKeys(cfg, c, mergeKeys(activeKeys, cfg.Inherited), parentTime, true)
@@ -187,14 +189,12 @@ func Verify(ctx context.Context, cfg Config, oldRev, newRev string) (Result, err
 			continue
 		}
 
-		if cfg.Skew > 0 || isLast {
-			verified, err := verifyCommitAgainstKeys(cfg, c, mergeKeys(activeKeys, cfg.Inherited), parentTime, false)
-			if err != nil {
-				return Result{}, fmt.Errorf("commit %s: %w", c.sha, err)
-			}
-			parentTime = verified.CommitterTime
-			lastVerified = verified
+		verified, err := verifyCommitAgainstKeys(cfg, c, mergeKeys(activeKeys, cfg.Inherited), parentTime, false)
+		if err != nil {
+			return Result{}, fmt.Errorf("commit %s: %w", c.sha, err)
 		}
+		parentTime = verified.CommitterTime
+		lastVerified = verified
 	}
 
 	finalPin, err := treeHashAt(repo, lastVerified.SHA, signingSub)
@@ -240,6 +240,54 @@ func VerifySignature(ctx context.Context, cfg Config, rev string) (Commit, error
 		Fingerprint:   ssh.FingerprintSHA256(pubKey),
 		CommitterTime: committerTime,
 	}, nil
+}
+
+// FirstRevoke returns the committer timestamp of the first commit in rev's
+// first-parent history that revoked the key with the given fingerprint.
+func FirstRevoke(ctx context.Context, cfg Config, rev string, fingerprint string) (time.Time, error) {
+	err := ctx.Err()
+	if err != nil {
+		return time.Time{}, err
+	}
+	release, err := lockRepo(ctx, cfg.Dir, true)
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer func() { _ = release() }()
+
+	repo, err := openRepo(cfg.Dir)
+	if err != nil {
+		return time.Time{}, err
+	}
+
+	signingSub := prefixPath(cfg.Prefix, cfg.signingDirName())
+
+	chain, err := firstParentChain(ctx, repo, "", rev)
+	if err != nil {
+		return time.Time{}, err
+	}
+
+	for _, c := range chain {
+		files, err := readTreeFiles(repo, c.sha, signingSub)
+		if err != nil {
+			return time.Time{}, err
+		}
+		keys, err := parseSigningFiles(files)
+		if err != nil {
+			return time.Time{}, err
+		}
+		for _, k := range keys {
+			if k.Fingerprint == fingerprint && k.Revoked(time.Time{}) {
+				info, err := readCommitInfo(repo, c.sha)
+				if err != nil {
+					return time.Time{}, err
+				}
+				return parseCommitterTime(info.raw)
+			}
+		}
+	}
+
+	return time.Time{}, fmt.Errorf("%w: no prior revocation commit found for %s in %s", ErrInvalidRevocation, fingerprint, rev)
 }
 
 func verifyCommitAgainstKeys(cfg Config, info gitCommitInfo, keys Keys, parentTime time.Time, requireMaintainer bool) (Commit, error) {

@@ -11,10 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/octocompose/octo/octogit"
+	octogit "github.com/octocompose/octo/git"
 )
-
-const zeroSHA = "0000000000000000000000000000000000000000"
 
 var version = "dev"
 
@@ -64,7 +62,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer, 
 		}
 		oldRev, newRev, ref := fields[0], fields[1], fields[2]
 
-		if newRev == zeroSHA {
+		if newRev == octogit.ZeroSHA {
 			if *allowDelete {
 				continue
 			}
@@ -77,7 +75,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer, 
 			Prefix: *prefix,
 			Skew:   *skew,
 		}
-		if oldRev != zeroSHA {
+		if oldRev != octogit.ZeroSHA {
 			pin, err := octogit.LoadPinHash(ctx, cfg, oldRev)
 			if err != nil {
 				return fmt.Errorf("ref %s: loading pin at %s: %w", ref, oldRev, err)

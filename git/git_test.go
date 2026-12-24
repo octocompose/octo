@@ -1,10 +1,12 @@
-package octogit_test
+package git_test
 
 import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/pem"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,7 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/ssh"
 
-	"github.com/octocompose/octo/octogit"
+	octogit "github.com/octocompose/octo/git"
 )
 
 type testIdentity struct {
@@ -84,7 +86,7 @@ func TestVerifyGenesisIncrementalAndStoreRules(t *testing.T) {
 		Pub:     maint.pubLine,
 		Comment: "alice yubikey",
 	}))
-	c0, err := octogit.CommitSigned(ctx, cfg, maint.signer, authorAt(t0), "init maintainer")
+	c0, err := octogit.CommitSignedWith(ctx, cfg, maint.signer, authorAt(t0), "init maintainer")
 	require.NoError(t, err)
 
 	pin0, err := octogit.LoadPinHash(ctx, cfg, c0)
@@ -122,12 +124,12 @@ func TestVerifyGenesisIncrementalAndStoreRules(t *testing.T) {
 		Pub:     accessor.pubLine,
 		Scopes:  []string{"deployments:read", "deployments:write"},
 	}))
-	c1, err := octogit.CommitSigned(ctx, cfg, maint.signer, authorAt(t0.Add(time.Minute)), "add node signer and admin accessor")
+	c1, err := octogit.CommitSignedWith(ctx, cfg, maint.signer, authorAt(t0.Add(time.Minute)), "add node signer and admin accessor")
 	require.NoError(t, err)
 
 	// Commit 2: signer commits normal content.
 	writeFile(t, dir, "settings/dns", "1.1.1.1\n")
-	c2, err := octogit.CommitSigned(ctx, cfg, signer.signer, authorAt(t0.Add(2*time.Minute)), "set dns")
+	c2, err := octogit.CommitSignedWith(ctx, cfg, signer.signer, authorAt(t0.Add(2*time.Minute)), "set dns")
 	require.NoError(t, err)
 
 	// Genesis verify with commit-0 pin still passes even though signing/ changed at c1.
@@ -157,20 +159,20 @@ func TestVerifyGenesisIncrementalAndStoreRules(t *testing.T) {
 
 	// Access-only role cannot sign Git commits.
 	writeFile(t, dir, "settings/dns", "9.9.9.9\n")
-	cBadAccessor, err := octogit.CommitSigned(ctx, cfg, accessor.signer, authorAt(t0.Add(3*time.Minute)), "accessor commit")
+	cBadAccessor, err := octogit.CommitSignedWith(ctx, cfg, accessor.signer, authorAt(t0.Add(3*time.Minute)), "accessor commit")
 	require.NoError(t, err)
 	_, err = octogit.Verify(ctx, cfgAt2, c2, cBadAccessor)
 	require.ErrorIs(t, err, octogit.ErrUntrustedSigner)
 
 	// Stranger cannot sign commits.
-	cBadStranger, err := octogit.CommitSigned(ctx, cfg, stranger.signer, authorAt(t0.Add(4*time.Minute)), "stranger commit", c2)
+	cBadStranger, err := octogit.CommitSignedWith(ctx, cfg, stranger.signer, authorAt(t0.Add(4*time.Minute)), "stranger commit", c2)
 	require.NoError(t, err)
 	_, err = octogit.Verify(ctx, cfgAt2, c2, cBadStranger)
 	require.ErrorIs(t, err, octogit.ErrUntrustedSigner)
 
 	// Signer cannot edit _acl (maintainer required).
 	writeFile(t, dir, "_acl", "settings/*: extend\n")
-	cBadACL, err := octogit.CommitSigned(ctx, cfg, signer.signer, authorAt(t0.Add(5*time.Minute)), "signer edits acl", c2)
+	cBadACL, err := octogit.CommitSignedWith(ctx, cfg, signer.signer, authorAt(t0.Add(5*time.Minute)), "signer edits acl", c2)
 	require.NoError(t, err)
 	_, err = octogit.Verify(ctx, cfgAt2, c2, cBadACL)
 	require.ErrorIs(t, err, octogit.ErrUnauthorizedStoreEdit)
@@ -182,7 +184,7 @@ func TestVerifyGenesisIncrementalAndStoreRules(t *testing.T) {
 		Version: 1,
 		Pub:     stranger.pubLine,
 	}))
-	cBadStore, err := octogit.CommitSigned(ctx, cfg, signer.signer, authorAt(t0.Add(6*time.Minute)), "signer adds rogue", c2)
+	cBadStore, err := octogit.CommitSignedWith(ctx, cfg, signer.signer, authorAt(t0.Add(6*time.Minute)), "signer adds rogue", c2)
 	require.NoError(t, err)
 	_, err = octogit.Verify(ctx, cfgAt2, c2, cBadStore)
 	require.ErrorIs(t, err, octogit.ErrUnauthorizedStoreEdit)
@@ -207,13 +209,13 @@ func TestVerifyRevocationMonotonicityAndAntiBackdating(t *testing.T) {
 	require.NoError(t, octogit.AddKey(cfg, octogit.Key{
 		Role: "signer", UUID: "node-1", Version: 1, Pub: signer.pubLine,
 	}))
-	c0, err := octogit.CommitSigned(ctx, cfg, maint.signer, authorAt(t0), "init")
+	c0, err := octogit.CommitSignedWith(ctx, cfg, maint.signer, authorAt(t0), "init")
 	require.NoError(t, err)
 
 	// Revoke node-1 at t0 + 1m.
 	revAt := t0.Add(time.Minute)
 	require.NoError(t, octogit.RevokeKey(cfg, octogit.KeyRef{Role: "signer", UUID: "node-1", Version: 1}, revAt, "decommissioned"))
-	cRev, err := octogit.CommitSigned(ctx, cfg, maint.signer, authorAt(t0.Add(2*time.Minute)), "revoke node-1")
+	cRev, err := octogit.CommitSignedWith(ctx, cfg, maint.signer, authorAt(t0.Add(2*time.Minute)), "revoke node-1")
 	require.NoError(t, err)
 
 	resRev, err := octogit.Verify(ctx, cfg, "", cRev)
@@ -226,28 +228,28 @@ func TestVerifyRevocationMonotonicityAndAntiBackdating(t *testing.T) {
 
 	// Anti-backdating: node-1 signs a descendant commit with a backdated timestamp before revAt -> still rejected!
 	writeFile(t, dir, "settings/backdated", "evil\n")
-	cBackdated, err := octogit.CommitSigned(ctx, cfg, signer.signer, authorAt(t0.Add(10*time.Second)), "backdated", cRev)
+	cBackdated, err := octogit.CommitSignedWith(ctx, cfg, signer.signer, authorAt(t0.Add(10*time.Second)), "backdated", cRev)
 	require.NoError(t, err)
 	_, err = octogit.Verify(ctx, cfgAtRev, cRev, cBackdated)
 	require.ErrorIs(t, err, octogit.ErrRevokedSigner)
 
 	// Monotonicity: moving expiry forward is rejected.
 	require.NoError(t, octogit.RevokeKey(cfg, octogit.KeyRef{Role: "signer", UUID: "node-1", Version: 1}, t0.Add(10*time.Minute), "extend"))
-	cForward, err := octogit.CommitSigned(ctx, cfg, maint.signer, authorAt(t0.Add(3*time.Minute)), "move expiry forward", cRev)
+	cForward, err := octogit.CommitSignedWith(ctx, cfg, maint.signer, authorAt(t0.Add(3*time.Minute)), "move expiry forward", cRev)
 	require.NoError(t, err)
 	_, err = octogit.Verify(ctx, cfgAtRev, cRev, cForward)
 	require.ErrorIs(t, err, octogit.ErrInvalidRevocation)
 
 	// Monotonicity: removing expiry (reactivating) is rejected.
 	require.NoError(t, os.Remove(filepath.Join(dir, "signing", "signer", "node-1", "1", "expiry")))
-	cReactivate, err := octogit.CommitSigned(ctx, cfg, maint.signer, authorAt(t0.Add(4*time.Minute)), "reactivate", cRev)
+	cReactivate, err := octogit.CommitSignedWith(ctx, cfg, maint.signer, authorAt(t0.Add(4*time.Minute)), "reactivate", cRev)
 	require.NoError(t, err)
 	_, err = octogit.Verify(ctx, cfgAtRev, cRev, cReactivate)
 	require.ErrorIs(t, err, octogit.ErrInvalidRevocation)
 
 	// Monotonicity: deleting key directory is rejected.
 	require.NoError(t, os.RemoveAll(filepath.Join(dir, "signing", "signer", "node-1", "1")))
-	cDeleted, err := octogit.CommitSigned(ctx, cfg, maint.signer, authorAt(t0.Add(5*time.Minute)), "delete key", cRev)
+	cDeleted, err := octogit.CommitSignedWith(ctx, cfg, maint.signer, authorAt(t0.Add(5*time.Minute)), "delete key", cRev)
 	require.NoError(t, err)
 	_, err = octogit.Verify(ctx, cfgAtRev, cRev, cDeleted)
 	require.ErrorIs(t, err, octogit.ErrInvalidRevocation)
@@ -257,7 +259,7 @@ func TestVerifyRevocationMonotonicityAndAntiBackdating(t *testing.T) {
 		Role: "signer", UUID: "node-1", Version: 1, Pub: signer.pubLine, Expiry: revAt,
 	}))
 	require.NoError(t, octogit.RevokeKey(cfg, octogit.KeyRef{Role: "maintainer", UUID: "alice", Version: 1}, t0.Add(6*time.Minute), "bye"))
-	cNoMaint, err := octogit.CommitSigned(ctx, cfg, maint.signer, authorAt(t0.Add(6*time.Minute)), "revoke last maintainer", cRev)
+	cNoMaint, err := octogit.CommitSignedWith(ctx, cfg, maint.signer, authorAt(t0.Add(6*time.Minute)), "revoke last maintainer", cRev)
 	require.NoError(t, err)
 	_, err = octogit.Verify(ctx, cfgAtRev, cRev, cNoMaint)
 	require.ErrorIs(t, err, octogit.ErrNoKeys)
@@ -282,19 +284,19 @@ func TestVerifyRepoCreationCeremonyAndSkew(t *testing.T) {
 	require.NoError(t, octogit.AddKey(cfg, octogit.Key{
 		Role: "maintainer", UUID: "bootstrap", Version: 1, Pub: bootstrap.pubLine,
 	}))
-	_, err := octogit.CommitSigned(ctx, cfg, bootstrap.signer, authorAt(t0), "bootstrap repo")
+	_, err := octogit.CommitSignedWith(ctx, cfg, bootstrap.signer, authorAt(t0), "bootstrap repo")
 	require.NoError(t, err)
 
 	// Commit 1: bootstrap adds human maintainer.
 	require.NoError(t, octogit.AddKey(cfg, octogit.Key{
 		Role: "maintainer", UUID: "human", Version: 1, Pub: human.pubLine,
 	}))
-	_, err = octogit.CommitSigned(ctx, cfg, bootstrap.signer, authorAt(t0.Add(time.Minute)), "add human maintainer")
+	_, err = octogit.CommitSignedWith(ctx, cfg, bootstrap.signer, authorAt(t0.Add(time.Minute)), "add human maintainer")
 	require.NoError(t, err)
 
 	// Commit 2: human revokes bootstrap maintainer.
 	require.NoError(t, octogit.RevokeKey(cfg, octogit.KeyRef{Role: "maintainer", UUID: "bootstrap", Version: 1}, t0.Add(2*time.Minute), "handoff complete"))
-	c2, err := octogit.CommitSigned(ctx, cfg, human.signer, authorAt(t0.Add(2*time.Minute)), "revoke bootstrap")
+	c2, err := octogit.CommitSignedWith(ctx, cfg, human.signer, authorAt(t0.Add(2*time.Minute)), "revoke bootstrap")
 	require.NoError(t, err)
 
 	res, err := octogit.Verify(ctx, cfg, "", c2)
@@ -304,7 +306,7 @@ func TestVerifyRepoCreationCeremonyAndSkew(t *testing.T) {
 
 	// Skew check rejects a commit outside cfg.Skew.
 	writeFile(t, dir, "settings/skew", "1\n")
-	cSkewed, err := octogit.CommitSigned(ctx, cfg, human.signer, authorAt(t0.Add(2*time.Hour)), "future commit")
+	cSkewed, err := octogit.CommitSignedWith(ctx, cfg, human.signer, authorAt(t0.Add(2*time.Hour)), "future commit")
 	require.NoError(t, err)
 	cfgAt2 := cfg
 	cfgAt2.Pin = res.Pin
@@ -340,7 +342,7 @@ func TestVerifyUnsignedCommitAndNonMaintainerGenesis(t *testing.T) {
 	require.NoError(t, octogit.AddKey(cfg, octogit.Key{
 		Role: "signer", UUID: "node-1", Version: 1, Pub: signer.pubLine,
 	}))
-	c0, err := octogit.CommitSigned(ctx, cfg, signer.signer, authorAt(t0), "signer-only genesis")
+	c0, err := octogit.CommitSignedWith(ctx, cfg, signer.signer, authorAt(t0), "signer-only genesis")
 	require.NoError(t, err)
 	_, err = octogit.Verify(ctx, cfg, "", c0)
 	require.ErrorIs(t, err, octogit.ErrUnauthorizedStoreEdit)
@@ -362,14 +364,14 @@ func TestVerifyTreeTopDownAndInheritance(t *testing.T) {
 	require.NoError(t, octogit.AddKey(ecaCfg, octogit.Key{
 		Role: "maintainer", UUID: "eca-m", Version: 1, Pub: ecaMaint.pubLine,
 	}))
-	ecaC0, err := octogit.CommitSigned(ctx, ecaCfg, ecaMaint.signer, authorAt(t0), "init eca")
+	ecaC0, err := octogit.CommitSignedWith(ctx, ecaCfg, ecaMaint.signer, authorAt(t0), "init eca")
 	require.NoError(t, err)
 	ecaPin0, err := octogit.LoadPinHash(ctx, ecaCfg, ecaC0)
 	require.NoError(t, err)
 
 	// Break-glass: root's maintainer commits directly into eca (valid only via inherited keys!).
 	writeFile(t, ecaDir, "settings/breakglass", "true\n")
-	ecaC1, err := octogit.CommitSigned(ctx, ecaCfg, rootMaint.signer, authorAt(t0.Add(2*time.Minute)), "root break-glass")
+	ecaC1, err := octogit.CommitSignedWith(ctx, ecaCfg, rootMaint.signer, authorAt(t0.Add(2*time.Minute)), "root break-glass")
 	require.NoError(t, err)
 
 	// Create europe repo delegating to eca.
@@ -381,7 +383,7 @@ func TestVerifyTreeTopDownAndInheritance(t *testing.T) {
 	writeFile(t, euDir, "delegations/eca/repo_read", ecaDir+"\n")
 	writeFile(t, euDir, "delegations/eca/repo_write", ecaDir+"\n")
 	writeFile(t, euDir, "delegations/eca/signers_hash", string(ecaPin0)+"\n")
-	euC0, err := octogit.CommitSigned(ctx, euCfg, euMaint.signer, authorAt(t0), "init europe")
+	euC0, err := octogit.CommitSignedWith(ctx, euCfg, euMaint.signer, authorAt(t0), "init europe")
 	require.NoError(t, err)
 	euPin0, err := octogit.LoadPinHash(ctx, euCfg, euC0)
 	require.NoError(t, err)
@@ -390,7 +392,7 @@ func TestVerifyTreeTopDownAndInheritance(t *testing.T) {
 	require.NoError(t, octogit.AddKey(euCfg, octogit.Key{
 		Role: "admin", UUID: "eu-user", Version: 1, Pub: euUser.pubLine, Scopes: []string{"read"},
 	}))
-	_, err = octogit.CommitSigned(ctx, euCfg, euMaint.signer, authorAt(t0.Add(time.Minute)), "add eu accessor")
+	_, err = octogit.CommitSignedWith(ctx, euCfg, euMaint.signer, authorAt(t0.Add(time.Minute)), "add eu accessor")
 	require.NoError(t, err)
 
 	// Create root repo delegating to europe.
@@ -402,7 +404,7 @@ func TestVerifyTreeTopDownAndInheritance(t *testing.T) {
 	writeFile(t, rootDir, "delegations/europe/repo_read", euDir+"\n")
 	writeFile(t, rootDir, "delegations/europe/repo_write", euDir+"\n")
 	writeFile(t, rootDir, "delegations/europe/signers_hash", string(euPin0)+"\n")
-	rootC0, err := octogit.CommitSigned(ctx, rootCfg, rootMaint.signer, authorAt(t0), "init root")
+	rootC0, err := octogit.CommitSignedWith(ctx, rootCfg, rootMaint.signer, authorAt(t0), "init root")
 	require.NoError(t, err)
 	rootPin0, err := octogit.LoadPinHash(ctx, rootCfg, rootC0)
 	require.NoError(t, err)
@@ -428,7 +430,7 @@ func TestVerifyTreeTopDownAndInheritance(t *testing.T) {
 	require.NoError(t, octogit.AddKey(fakeEuCfg, octogit.Key{
 		Role: "maintainer", UUID: "evil", Version: 1, Pub: attacker.pubLine,
 	}))
-	_, err = octogit.CommitSigned(ctx, fakeEuCfg, attacker.signer, authorAt(t0), "fake europe")
+	_, err = octogit.CommitSignedWith(ctx, fakeEuCfg, attacker.signer, authorAt(t0), "fake europe")
 	require.NoError(t, err)
 
 	hostileOpener := func(_ context.Context, d octogit.Delegation) (octogit.Config, string, error) {
@@ -453,7 +455,7 @@ func TestVerifyPrefixAndFIDO2Signature(t *testing.T) {
 	require.NoError(t, octogit.AddKey(cfg, octogit.Key{
 		Role: "maintainer", UUID: "alice", Version: 1, Pub: maint.pubLine,
 	}))
-	c0, err := octogit.CommitSigned(ctx, cfg, maint.signer, authorAt(t0), "prefixed init")
+	c0, err := octogit.CommitSignedWith(ctx, cfg, maint.signer, authorAt(t0), "prefixed init")
 	require.NoError(t, err)
 
 	res, err := octogit.Verify(ctx, cfg, "", c0)
@@ -503,7 +505,7 @@ func TestCallerWorkflowsHostcCLIAndOctohostdRefresh(t *testing.T) {
 	require.NoError(t, octogit.AddKey(childCfg, octogit.Key{
 		Role: "maintainer", UUID: "child-m", Version: 1, Pub: childMaint.pubLine,
 	}))
-	childC0, err := octogit.CommitSigned(ctx, childCfg, childMaint.signer, authorAt(t0), "init child")
+	childC0, err := octogit.CommitSignedWith(ctx, childCfg, childMaint.signer, authorAt(t0), "init child")
 	require.NoError(t, err)
 	childPin0, err := octogit.LoadPinHash(ctx, childCfg, childC0)
 	require.NoError(t, err)
@@ -517,7 +519,7 @@ func TestCallerWorkflowsHostcCLIAndOctohostdRefresh(t *testing.T) {
 	writeFile(t, rootDir, "delegations/child/repo_read", childDir+"\n")
 	writeFile(t, rootDir, "delegations/child/repo_write", childDir+"\n")
 	writeFile(t, rootDir, "delegations/child/signers_hash", string(childPin0)+"\n")
-	rootC0, err := octogit.CommitSigned(ctx, rootCfg, maint.signer, authorAt(t0), "init root")
+	rootC0, err := octogit.CommitSignedWith(ctx, rootCfg, maint.signer, authorAt(t0), "init root")
 	require.NoError(t, err)
 	rootPin0, err := octogit.LoadPinHash(ctx, rootCfg, rootC0)
 	require.NoError(t, err)
@@ -528,7 +530,7 @@ func TestCallerWorkflowsHostcCLIAndOctohostdRefresh(t *testing.T) {
 		Role: userRef.Role, UUID: userRef.UUID, Version: userRef.Version, Pub: user.pubLine,
 	}))
 	require.NoError(t, octogit.SetScopes(rootCfg, userRef, []string{"apps:read", "", "apps:deploy"}))
-	rootC1, err := octogit.CommitSigned(ctx, rootCfg, maint.signer, authorAt(t0.Add(time.Minute)), "add ci-bot")
+	rootC1, err := octogit.CommitSignedWith(ctx, rootCfg, maint.signer, authorAt(t0.Add(time.Minute)), "add ci-bot")
 	require.NoError(t, err)
 
 	prePushCfg := rootCfg
@@ -563,7 +565,7 @@ func TestCallerWorkflowsHostcCLIAndOctohostdRefresh(t *testing.T) {
 
 	// Leaf advances -> octohostd refreshes via incremental Verify using last hop's (SHA, Pin).
 	writeFile(t, childDir, "settings/feature", "on\n")
-	childC1, err := octogit.CommitSigned(ctx, childCfg, childMaint.signer, authorAt(t0.Add(2*time.Minute)), "leaf update")
+	childC1, err := octogit.CommitSignedWith(ctx, childCfg, childMaint.signer, authorAt(t0.Add(2*time.Minute)), "leaf update")
 	require.NoError(t, err)
 
 	refreshCfg := childCfg
@@ -608,7 +610,7 @@ func TestStoreAndSignatureErrorPaths(t *testing.T) {
 	require.Error(t, octogit.SetScopes(cfg, octogit.KeyRef{Role: "signer", UUID: "s", Version: 1}, []string{"read"}))
 	require.Error(t, octogit.SetScopes(cfg, octogit.KeyRef{Role: "admin", UUID: "u", Version: 1}, []string{"bad\nscope"}))
 
-	_, err := octogit.CommitSigned(ctx, cfg, nil, authorAt(t0), "no signer")
+	_, err := octogit.CommitSignedWith(ctx, cfg, nil, authorAt(t0), "no signer")
 	require.Error(t, err)
 
 	// Key.Revoked with zero time returns true when Expiry is set.
@@ -619,7 +621,7 @@ func TestStoreAndSignatureErrorPaths(t *testing.T) {
 
 	// Missing signing/ and delegations/ at a commit.
 	writeFile(t, dir, "README.md", "empty\n")
-	cEmpty, err := octogit.CommitSigned(ctx, cfg, maint.signer, authorAt(t0), "no signing dir")
+	cEmpty, err := octogit.CommitSignedWith(ctx, cfg, maint.signer, authorAt(t0), "no signing dir")
 	require.NoError(t, err)
 
 	emptyKeys, err := octogit.LoadKeys(ctx, cfg, cEmpty)
@@ -637,14 +639,14 @@ func TestStoreAndSignatureErrorPaths(t *testing.T) {
 	badDir := initTestRepo(t)
 	badCfg := octogit.Config{Dir: badDir, Now: func() time.Time { return t0 }}
 	require.NoError(t, octogit.AddKey(badCfg, octogit.Key{Role: "maintainer", UUID: "m", Version: 1, Pub: maint.pubLine}))
-	cGood, err := octogit.CommitSigned(ctx, badCfg, maint.signer, authorAt(t0), "good init")
+	cGood, err := octogit.CommitSignedWith(ctx, badCfg, maint.signer, authorAt(t0), "good init")
 	require.NoError(t, err)
 	goodPin, err := octogit.LoadPinHash(ctx, badCfg, cGood)
 	require.NoError(t, err)
 
 	// Swap fingerprint under same KeyRef -> ErrInvalidRevocation.
 	require.NoError(t, octogit.AddKey(badCfg, octogit.Key{Role: "maintainer", UUID: "m", Version: 1, Pub: other.pubLine}))
-	cSwap, err := octogit.CommitSigned(ctx, badCfg, maint.signer, authorAt(t0.Add(time.Minute)), "swap pubkey", cGood)
+	cSwap, err := octogit.CommitSignedWith(ctx, badCfg, maint.signer, authorAt(t0.Add(time.Minute)), "swap pubkey", cGood)
 	require.NoError(t, err)
 	badCfgPinned := badCfg
 	badCfgPinned.Pin = goodPin
@@ -654,14 +656,14 @@ func TestStoreAndSignatureErrorPaths(t *testing.T) {
 	// Non-UTC expiry file -> ErrInvalidRevocation.
 	writeFile(t, badDir, "signing/maintainer/m/1/key.pub", maint.pubLine+"\n")
 	writeFile(t, badDir, "signing/maintainer/m/1/expiry", "2026-12-15T10:00:00+01:00\n")
-	cBadExp, err := octogit.CommitSigned(ctx, badCfg, maint.signer, authorAt(t0.Add(2*time.Minute)), "non-utc expiry", cGood)
+	cBadExp, err := octogit.CommitSignedWith(ctx, badCfg, maint.signer, authorAt(t0.Add(2*time.Minute)), "non-utc expiry", cGood)
 	require.NoError(t, err)
 	_, err = octogit.LoadKeys(ctx, badCfg, cBadExp)
 	require.ErrorIs(t, err, octogit.ErrInvalidRevocation)
 
 	// Empty expiry file -> ErrInvalidRevocation.
 	writeFile(t, badDir, "signing/maintainer/m/1/expiry", "   \n")
-	cEmptyExp, err := octogit.CommitSigned(ctx, badCfg, maint.signer, authorAt(t0.Add(3*time.Minute)), "empty expiry", cGood)
+	cEmptyExp, err := octogit.CommitSignedWith(ctx, badCfg, maint.signer, authorAt(t0.Add(3*time.Minute)), "empty expiry", cGood)
 	require.NoError(t, err)
 	_, err = octogit.LoadKeys(ctx, badCfg, cEmptyExp)
 	require.ErrorIs(t, err, octogit.ErrInvalidRevocation)
@@ -669,7 +671,7 @@ func TestStoreAndSignatureErrorPaths(t *testing.T) {
 	// Missing key.pub with stray comment file -> ErrNoKeys.
 	require.NoError(t, os.Remove(filepath.Join(badDir, "signing", "maintainer", "m", "1", "expiry")))
 	writeFile(t, badDir, "signing/signer/orphan/1/comment", "no pub\n")
-	cOrphan, err := octogit.CommitSigned(ctx, badCfg, maint.signer, authorAt(t0.Add(4*time.Minute)), "orphan", cGood)
+	cOrphan, err := octogit.CommitSignedWith(ctx, badCfg, maint.signer, authorAt(t0.Add(4*time.Minute)), "orphan", cGood)
 	require.NoError(t, err)
 	_, err = octogit.LoadKeys(ctx, badCfg, cOrphan)
 	require.ErrorIs(t, err, octogit.ErrNoKeys)
@@ -732,7 +734,7 @@ func TestRepoLockIsSharedForReadersAndExclusiveForWriters(t *testing.T) {
 	_, err = octogit.LoadKeys(shortCtx, cfg, "HEAD")
 	require.ErrorIs(t, err, context.DeadlineExceeded, "a reader waits for an exclusive holder")
 
-	_, err = octogit.CommitSigned(shortCtx, cfg, maint.signer, authorAt(time.Unix(0, 0)), "msg")
+	_, err = octogit.CommitSignedWith(shortCtx, cfg, maint.signer, authorAt(time.Unix(0, 0)), "msg")
 	require.ErrorIs(t, err, context.DeadlineExceeded, "a writer waits for an exclusive holder")
 
 	require.NoError(t, held.Unlock())
@@ -758,4 +760,117 @@ func TestRepoLockIsSharedForReadersAndExclusiveForWriters(t *testing.T) {
 	}
 
 	require.FileExists(t, dir+".lock", "the lock file stays beside the repo")
+}
+
+func appendRepoConfig(t *testing.T, dir string, text string) {
+	t.Helper()
+
+	f, err := os.OpenFile(filepath.Join(dir, ".git", "config"), os.O_APPEND|os.O_WRONLY, 0o600)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, f.Close()) }()
+	_, err = f.WriteString(text)
+	require.NoError(t, err)
+}
+
+func setRepoUserConfig(t *testing.T, dir string, signingKey string) {
+	t.Helper()
+	appendRepoConfig(t, dir, fmt.Sprintf("\n[user]\n\tname = Test User\n\temail = test@example.com\n\tsigningKey = %s\n", signingKey))
+}
+
+func newTestKeyPair(t *testing.T) (string, ssh.Signer) {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	signer, err := ssh.NewSignerFromKey(priv)
+	require.NoError(t, err)
+	block, err := ssh.MarshalPrivateKey(priv, "")
+	require.NoError(t, err)
+	keyPath := filepath.Join(t.TempDir(), "id_ed25519")
+	require.NoError(t, os.WriteFile(keyPath, pem.EncodeToMemory(block), 0o600))
+	require.NoError(t, os.WriteFile(keyPath+".pub", ssh.MarshalAuthorizedKey(signer.PublicKey()), 0o600))
+	return keyPath, signer
+}
+
+func commitSignedFile(ctx context.Context, t *testing.T, dir string) string {
+	t.Helper()
+	writeFile(t, dir, "file.txt", "hello\n")
+	require.NoError(t, octogit.StageAll(ctx, dir))
+	sha, err := octogit.CommitSigned(ctx, dir, "genesis")
+	require.NoError(t, err)
+	return sha
+}
+
+func TestInitCreatesRepoOnMain(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "repo")
+	require.NoError(t, octogit.Init(dir))
+
+	repo, err := git.PlainOpen(dir)
+	require.NoError(t, err)
+	head, err := repo.Reference(plumbing.HEAD, false)
+	require.NoError(t, err)
+	require.Equal(t, plumbing.SymbolicReference, head.Type())
+	require.Equal(t, plumbing.NewBranchReferenceName("main"), head.Target())
+
+	cfg, err := repo.Config()
+	require.NoError(t, err)
+	require.Equal(t, "ssh", cfg.GPG.Format)
+
+	// Failure path: initializing over an existing repository fails.
+	require.Error(t, octogit.Init(dir))
+}
+
+func TestCommitSignedForcesSSHFormat(t *testing.T) {
+	ctx := context.Background()
+	dir := initTestRepo(t)
+	keyPath, signer := newTestKeyPair(t)
+	setRepoUserConfig(t, dir, keyPath)
+	appendRepoConfig(t, dir, "\n[gpg]\n\tformat = openpgp\n")
+
+	sha := commitSignedFile(ctx, t, dir)
+	c, err := octogit.VerifySignature(ctx, octogit.Config{Dir: dir}, sha)
+	require.NoError(t, err)
+	require.Equal(t, ssh.FingerprintSHA256(signer.PublicKey()), c.Fingerprint)
+
+	repo, err := git.PlainOpen(dir)
+	require.NoError(t, err)
+	cfg, err := repo.Config()
+	require.NoError(t, err)
+	require.Equal(t, "ssh", cfg.GPG.Format)
+}
+
+func TestCommitSignedSigningKeyResolution(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("public key path strips .pub", func(t *testing.T) {
+		dir := initTestRepo(t)
+		keyPath, signer := newTestKeyPair(t)
+		setRepoUserConfig(t, dir, keyPath+".pub")
+
+		sha := commitSignedFile(ctx, t, dir)
+		c, err := octogit.VerifySignature(ctx, octogit.Config{Dir: dir}, sha)
+		require.NoError(t, err)
+		require.Equal(t, ssh.FingerprintSHA256(signer.PublicKey()), c.Fingerprint)
+	})
+
+	t.Run("private key path direct", func(t *testing.T) {
+		dir := initTestRepo(t)
+		keyPath, signer := newTestKeyPair(t)
+		setRepoUserConfig(t, dir, keyPath)
+
+		sha := commitSignedFile(ctx, t, dir)
+		c, err := octogit.VerifySignature(ctx, octogit.Config{Dir: dir}, sha)
+		require.NoError(t, err)
+		require.Equal(t, ssh.FingerprintSHA256(signer.PublicKey()), c.Fingerprint)
+	})
+
+	t.Run("missing key fails", func(t *testing.T) {
+		dir := initTestRepo(t)
+		setRepoUserConfig(t, dir, filepath.Join(t.TempDir(), "absent"))
+
+		writeFile(t, dir, "file.txt", "hello\n")
+		require.NoError(t, octogit.StageAll(ctx, dir))
+		_, err := octogit.CommitSigned(ctx, dir, "genesis")
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "loading private key")
+	})
 }

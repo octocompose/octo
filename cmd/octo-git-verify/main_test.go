@@ -13,7 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/ssh"
 
-	"github.com/octocompose/octo/octogit"
+	octogit "github.com/octocompose/octo/git"
 )
 
 func TestVerifyHookCLI(t *testing.T) {
@@ -33,25 +33,25 @@ func TestVerifyHookCLI(t *testing.T) {
 	require.NoError(t, octogit.AddKey(cfg, octogit.Key{
 		Role: "maintainer", UUID: "alice", Version: 1, Pub: pubLine,
 	}))
-	c0, err := octogit.CommitSigned(ctx, cfg, signer, octogit.Author{Name: "Alice", Email: "a@b.c", When: now}, "init")
+	c0, err := octogit.CommitSignedWith(ctx, cfg, signer, octogit.Author{Name: "Alice", Email: "a@b.c", When: now}, "init")
 	require.NoError(t, err)
 
-	// New branch push (zeroSHA -> c0) passes.
+	// New branch push (octogit.ZeroSHA -> c0) passes.
 	var out, errBuf bytes.Buffer
-	stdin := strings.NewReader(zeroSHA + " " + c0 + " refs/heads/main\n")
+	stdin := strings.NewReader(octogit.ZeroSHA + " " + c0 + " refs/heads/main\n")
 	require.NoError(t, run(ctx, []string{"--dir", dir, "--skew", "5m"}, stdin, &out, &errBuf))
 
 	// Incremental push (c0 -> c1) passes.
-	c1, err := octogit.CommitSigned(ctx, cfg, signer, octogit.Author{Name: "Alice", Email: "a@b.c", When: now}, "second")
+	c1, err := octogit.CommitSignedWith(ctx, cfg, signer, octogit.Author{Name: "Alice", Email: "a@b.c", When: now}, "second")
 	require.NoError(t, err)
 	stdin = strings.NewReader(c0 + " " + c1 + " refs/heads/main\n")
 	require.NoError(t, run(ctx, []string{"--dir", dir, "--skew", "5m"}, stdin, &out, &errBuf))
 
 	// Ref deletion rejected by default, allowed with --allow-delete.
-	stdin = strings.NewReader(c1 + " " + zeroSHA + " refs/heads/main\n")
+	stdin = strings.NewReader(c1 + " " + octogit.ZeroSHA + " refs/heads/main\n")
 	require.Error(t, run(ctx, []string{"--dir", dir}, stdin, &out, &errBuf))
 
-	stdin = strings.NewReader(c1 + " " + zeroSHA + " refs/heads/main\n")
+	stdin = strings.NewReader(c1 + " " + octogit.ZeroSHA + " refs/heads/main\n")
 	require.NoError(t, run(ctx, []string{"--dir", dir, "--allow-delete"}, stdin, &out, &errBuf))
 
 	// --version prints version string.
@@ -66,7 +66,7 @@ func TestVerifyHookCLI(t *testing.T) {
 	require.Error(t, run(ctx, []string{"--no-such-flag"}, strings.NewReader(""), &out, &errBuf))
 
 	// Skewed push is rejected with ErrTimestampSkew.
-	cSkew, err := octogit.CommitSigned(ctx, cfg, signer, octogit.Author{Name: "Alice", Email: "a@b.c", When: now.Add(2 * time.Hour)}, "skewed")
+	cSkew, err := octogit.CommitSignedWith(ctx, cfg, signer, octogit.Author{Name: "Alice", Email: "a@b.c", When: now.Add(2 * time.Hour)}, "skewed")
 	require.NoError(t, err)
 	stdin = strings.NewReader(c1 + " " + cSkew + " refs/heads/main\n")
 	require.ErrorIs(t, run(ctx, []string{"--dir", dir, "--skew", "5m"}, stdin, &out, &errBuf), octogit.ErrTimestampSkew)

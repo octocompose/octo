@@ -1,4 +1,4 @@
-package octogit
+package git
 
 import (
 	"context"

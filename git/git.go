@@ -1,4 +1,4 @@
-package octogit
+package git
 
 import (
 	"bytes"
@@ -12,6 +12,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"time"
 
 	git "github.com/go-git/go-git/v6"
 	"github.com/go-git/go-git/v6/plumbing"
@@ -25,11 +26,16 @@ type gitCommitInfo struct {
 	raw     []byte
 }
 
+// openRepo opens the repository at dir (bare repos included) or walks up
+// from dir to the containing repository.
 func openRepo(dir string) (*git.Repository, error) {
 	if dir == "" {
 		return nil, fmt.Errorf("repository directory is required")
 	}
-	repo, err := git.PlainOpen(dir)
+	if repo, err := git.PlainOpen(dir); err == nil {
+		return repo, nil
+	}
+	repo, err := git.PlainOpenWithOptions(dir, &git.PlainOpenOptions{DetectDotGit: true})
 	if err != nil {
 		return nil, fmt.Errorf("opening repository %s: %w", dir, err)
 	}
@@ -277,8 +283,69 @@ func treeHashAt(repo *git.Repository, rev string, subPath string) (Hash, error) 
 	return Hash(entry.Hash.String()), nil
 }
 
-// CommitSigned stages the working tree and creates an SSH-signed commit, returning its SHA.
-func CommitSigned(ctx context.Context, cfg Config, signer ssh.Signer, author Author, msg string, parents ...string) (string, error) {
+// CommitSigned creates an SSH-signed commit on HEAD with the staged index
+// (git commit -S -m msg), reading user.signingkey, user.name, and user.email
+// from the git config of dir. The caller stages; nothing is auto-staged.
+// Returns the new commit SHA.
+func CommitSigned(ctx context.Context, dir string, msg string, parents ...string) (string, error) {
+	err := ctx.Err()
+	if err != nil {
+		return "", err
+	}
+
+	release, err := lockRepo(ctx, dir, false)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = release() }()
+
+	repo, err := openRepo(dir)
+	if err != nil {
+		return "", err
+	}
+	err = forceSSHFormat(repo)
+	if err != nil {
+		return "", err
+	}
+	wt, err := repo.Worktree()
+	if err != nil {
+		return "", fmt.Errorf("opening worktree %s: %w", dir, err)
+	}
+	signer, err := loadSSHSigner(dir)
+	if err != nil {
+		return "", err
+	}
+	name := ConfigValue(dir, "user.name")
+	email := ConfigValue(dir, "user.email")
+	if name == "" || email == "" {
+		return "", fmt.Errorf("git user.name and user.email are required to commit")
+	}
+	sig := &object.Signature{Name: name, Email: email, When: time.Now().UTC()}
+
+	var parentHashes []plumbing.Hash
+	for _, p := range parents {
+		c, err := resolveCommit(repo, p)
+		if err != nil {
+			return "", err
+		}
+		parentHashes = append(parentHashes, c.Hash)
+	}
+
+	hash, err := wt.Commit(msg, &git.CommitOptions{
+		Author:    sig,
+		Committer: sig,
+		Parents:   parentHashes,
+		Signer:    sshCommitSigner{signer: signer},
+	})
+	if err != nil {
+		return "", fmt.Errorf("creating signed commit: %w", err)
+	}
+	return hash.String(), nil
+}
+
+// CommitSignedWith stages the working tree and creates an SSH-signed commit
+// with the given signer and author, returning its SHA.
+func CommitSignedWith(ctx context.Context, cfg Config, signer ssh.Signer, author Author, msg string, parents ...string) (string, error) {
 	err := ctx.Err()
 	if err != nil {
 		return "", err
@@ -293,7 +360,16 @@ func CommitSigned(ctx context.Context, cfg Config, signer ssh.Signer, author Aut
 	}
 	defer func() { _ = release() }()
 
+	return commitSigned(cfg, signer, author, msg, parents...)
+}
+
+// commitSigned is CommitSigned without the lock; the caller must hold it.
+func commitSigned(cfg Config, signer ssh.Signer, author Author, msg string, parents ...string) (string, error) {
 	repo, err := openRepo(cfg.Dir)
+	if err != nil {
+		return "", err
+	}
+	err = forceSSHFormat(repo)
 	if err != nil {
 		return "", err
 	}

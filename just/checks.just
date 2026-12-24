@@ -12,33 +12,42 @@ fix path="./...":
 tidy:
     go mod tidy
 
-# Check package boundaries: only octogit/git.go may import go-git, and octogit may not import age.
+# Check package boundaries: only the git package may import go-git, git stays
+# Git-only, progress stays standalone, and forge never touches git.
 boundary:
     #!/usr/bin/env bash
     set -euo pipefail
     failed=0
 
-    # Only octogit/git.go (and tests) may import go-git.
-    hits=$(grep -rn '"github.com/go-git/' --include='*.go' . | grep -v '^\./octogit/git\.go:' | grep -v '_test\.go:' || true)
+    # Only ./git/ (and tests) may import go-git directly.
+    hits=$(grep -rn '"github.com/go-git/' --include='*.go' . | grep -v '_test\.go:' | grep -v '^\./git/' || true)
     if [ -n "$hits" ]; then
-        echo "==> only octogit/git.go may import go-git:"
+        echo "==> only the git package may import go-git:"
         echo "$hits" | sed 's/^/    /'
         failed=1
     fi
 
-    # octogit is Git-only: never import age, octoage, or progress.
-    age_hits=$(go list -deps ./octogit/... 2>/dev/null | grep -E 'filippo\.io/age|github\.com/octocompose/octo/(octoage|progress)' || true)
+    # git is Git-only: never import age, octoage, progress, or forge.
+    age_hits=$(go list -deps ./git/... 2>/dev/null | grep -E 'filippo\.io/age|github\.com/octocompose/octo/(age|progress|forge)' || true)
     if [ -n "$age_hits" ]; then
-        echo "==> octogit must not import age, octoage, or progress:"
+        echo "==> git must not import age, octo/age, progress, or forge:"
         echo "$age_hits" | sed 's/^/    /'
         failed=1
     fi
 
-    # progress is standalone: never import octogit or go-git.
-    prog_hits=$(go list -deps ./progress/... 2>/dev/null | grep -E 'github\.com/go-git/|github\.com/octocompose/octo/octogit' || true)
+    # progress is standalone: never import git or go-git.
+    prog_hits=$(go list -deps ./progress/... 2>/dev/null | grep -E 'github\.com/go-git/go-git|github\.com/octocompose/octo/git' || true)
     if [ -n "$prog_hits" ]; then
-        echo "==> progress must not import octogit or go-git:"
+        echo "==> progress must not import git or go-git:"
         echo "$prog_hits" | sed 's/^/    /'
+        failed=1
+    fi
+
+    # forge is API-only: never import git or go-git.
+    forge_hits=$(go list -deps ./forge/... 2>/dev/null | grep -E 'github\.com/go-git/go-git|github\.com/octocompose/octo/git' || true)
+    if [ -n "$forge_hits" ]; then
+        echo "==> forge must not import git or go-git:"
+        echo "$forge_hits" | sed 's/^/    /'
         failed=1
     fi
 

@@ -1,4 +1,4 @@
-package octogit
+package git
 
 import (
 	"context"
@@ -29,6 +29,8 @@ var (
 	ErrUnauthorizedStoreEdit = errors.New("store edit requires a maintainer signature")
 	// ErrTimestampSkew reports a commit timestamp outside the allowed skew window.
 	ErrTimestampSkew = errors.New("commit timestamp skew exceeds limit")
+	// ErrLeaseRejected reports a push whose remote branch moved since the last fetch.
+	ErrLeaseRejected = errors.New("remote branch moved since last fetch")
 )
 
 // Hash is a Git tree hash pinning a signing/ directory.
@@ -97,13 +99,37 @@ func (ks Keys) Active(at time.Time) Keys {
 type Config struct {
 	Dir    string
 	Prefix string
+	// SigningDir is the repository-relative directory holding key entries.
+	// Defaults to "signing" when empty.
+	SigningDir string
 	// Pin is the expected signing/ tree hash. When oldRev is "" / zero SHA, it
 	// pins commit 0 (optional; omit for TOFU). When oldRev is non-empty, it is
 	// required and pins oldRev itself - never the commit-0 delegation pin.
-	Pin       Hash
-	Inherited Keys
-	Now       func() time.Time
-	Skew      time.Duration
+	Pin Hash
+	// LockTimeout bounds how long a writer without a context waits for the
+	// repository lock. Defaults to 5 seconds when zero.
+	LockTimeout time.Duration
+	Inherited   Keys
+	Now         func() time.Time
+	Skew        time.Duration
+}
+
+// signingDirName returns the configured signing directory name or the default.
+func (c Config) signingDirName() string {
+	if c.SigningDir != "" {
+		return c.SigningDir
+	}
+
+	return signingDir
+}
+
+// lockTimeout returns the configured lock timeout or the default.
+func (c Config) lockTimeout() time.Duration {
+	if c.LockTimeout > 0 {
+		return c.LockTimeout
+	}
+
+	return lockWait
 }
 
 func (c Config) now() time.Time {

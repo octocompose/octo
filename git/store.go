@@ -1,8 +1,9 @@
-package octogit
+package git
 
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -62,7 +63,7 @@ func keyDirFS(cfg Config, ref KeyRef) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	rel := prefixPath(cfg.Prefix, path.Join(signingDir, ref.Role, ref.UUID, strconv.Itoa(ref.Version)))
+	rel := prefixPath(cfg.Prefix, path.Join(cfg.signingDirName(), ref.Role, ref.UUID, strconv.Itoa(ref.Version)))
 
 	return filepath.Join(cfg.Dir, filepath.FromSlash(rel)), nil
 }
@@ -84,8 +85,45 @@ func LoadKeys(ctx context.Context, cfg Config, rev string) (Keys, error) {
 		return nil, err
 	}
 
-	files, err := readTreeFiles(repo, rev, prefixPath(cfg.Prefix, signingDir))
+	files, err := readTreeFiles(repo, rev, prefixPath(cfg.Prefix, cfg.signingDirName()))
 	if err != nil {
+		return nil, err
+	}
+	if len(files) == 0 {
+		return nil, nil
+	}
+
+	return parseSigningFiles(files)
+}
+
+// LoadKeysWorktree reads all key entries from the signing/ directory in the
+// working tree at cfg.Dir, including uncommitted changes. cfg.Prefix is
+// relative to cfg.Dir, which must be the directory holding signing/.
+func LoadKeysWorktree(cfg Config) (Keys, error) {
+	root := filepath.Join(cfg.Dir, filepath.FromSlash(prefixPath(cfg.Prefix, cfg.signingDirName())))
+	files := map[string][]byte{}
+	err := filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		data, err := os.ReadFile(p) //nolint:gosec // reading the key store the user asked to check
+		if err != nil {
+			return err
+		}
+		files[filepath.ToSlash(rel)] = data
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
 		return nil, err
 	}
 	if len(files) == 0 {
@@ -295,18 +333,43 @@ func LoadPinHash(ctx context.Context, cfg Config, rev string) (Hash, error) {
 		return "", err
 	}
 
-	return treeHashAt(repo, rev, prefixPath(cfg.Prefix, signingDir))
+	return treeHashAt(repo, rev, prefixPath(cfg.Prefix, cfg.signingDirName()))
 }
 
 // AddKey writes a key entry under signing/<role>/<uuid>/<version>/ in the working tree.
 func AddKey(cfg Config, k Key) error {
-	release, err := lockRepoWait(cfg.Dir)
+	release, err := lockRepoWait(cfg.Dir, cfg.lockTimeout())
 	if err != nil {
 		return err
 	}
 	defer func() { _ = release() }()
 
 	return addKey(cfg, k)
+}
+
+// AddKeyAndCommit writes a key entry and creates an SSH-signed commit in one
+// lock hold, so no other process can interleave between the write and the commit.
+func AddKeyAndCommit(ctx context.Context, cfg Config, k Key, signer ssh.Signer, author Author, msg string, parents ...string) (string, error) {
+	err := ctx.Err()
+	if err != nil {
+		return "", err
+	}
+	if signer == nil {
+		return "", fmt.Errorf("SSH signer is required")
+	}
+
+	release, err := lockRepo(ctx, cfg.Dir, false)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = release() }()
+
+	err = addKey(cfg, k)
+	if err != nil {
+		return "", err
+	}
+
+	return commitSigned(cfg, signer, author, msg, parents...)
 }
 
 func addKey(cfg Config, k Key) error {
@@ -351,7 +414,7 @@ func addKey(cfg Config, k Key) error {
 
 // RevokeKey writes expiry (RFC 3339 UTC timestamp and optional reason) for ref in place.
 func RevokeKey(cfg Config, ref KeyRef, at time.Time, reason string) error {
-	release, err := lockRepoWait(cfg.Dir)
+	release, err := lockRepoWait(cfg.Dir, cfg.lockTimeout())
 	if err != nil {
 		return err
 	}
@@ -386,7 +449,7 @@ func revokeKey(cfg Config, ref KeyRef, at time.Time, reason string) error {
 
 // SetScopes writes the scopes file for an accessor key entry in the working tree.
 func SetScopes(cfg Config, ref KeyRef, scopes []string) error {
-	release, err := lockRepoWait(cfg.Dir)
+	release, err := lockRepoWait(cfg.Dir, cfg.lockTimeout())
 	if err != nil {
 		return err
 	}

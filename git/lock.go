@@ -1,4 +1,4 @@
-package octogit
+package git
 
 import (
 	"context"
@@ -54,8 +54,8 @@ func lockRepo(ctx context.Context, dir string, shared bool) (func() error, error
 }
 
 // lockRepoWait is lockRepo's exclusive form for writers that take no context.
-func lockRepoWait(dir string) (func() error, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), lockWait)
+func lockRepoWait(dir string, timeout time.Duration) (func() error, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	return lockRepo(ctx, dir, false)
