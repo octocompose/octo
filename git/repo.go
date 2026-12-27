@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os/exec"
 	"path"
 	"sort"
 	"strings"
@@ -808,5 +809,51 @@ func Push(ctx context.Context, dir string, opts PushOptions) error {
 		return fmt.Errorf("pushing to %s: %w", remoteName, err)
 	}
 
+	return nil
+}
+
+// CurrentBranch returns the short name of the branch HEAD points at in the
+// repository at dir.
+func CurrentBranch(ctx context.Context, dir string) (string, error) {
+	release, err := lockRepo(ctx, dir, true)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = release() }()
+
+	repo, err := openRepo(dir)
+	if err != nil {
+		return "", err
+	}
+	head, err := repo.Head()
+	if err != nil {
+		return "", err
+	}
+	if !head.Name().IsBranch() {
+		return "", fmt.Errorf("HEAD is detached in %s", dir)
+	}
+	return head.Name().Short(), nil
+}
+
+// Pull fast-forwards the current branch of the repository at dir to
+// remote/branch via the git CLI. It never creates commits and never touches
+// uncommitted changes: a diverged or dirty tree fails, and the git output is
+// included in the error.
+func Pull(ctx context.Context, dir string, remote string, branch string) error {
+	release, err := lockRepo(ctx, dir, false)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = release() }()
+
+	cmd := exec.CommandContext(ctx, "git", "-C", dir, "pull", "--ff-only", remote, branch) //nolint:gosec // dir, remote and branch come from the user's own checkout
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		detail := strings.TrimSpace(string(out))
+		if detail != "" {
+			return fmt.Errorf("git pull --ff-only %s %s: %w: %s", remote, branch, err, detail)
+		}
+		return fmt.Errorf("git pull --ff-only %s %s: %w", remote, branch, err)
+	}
 	return nil
 }
