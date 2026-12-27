@@ -158,6 +158,63 @@ func TestGetPR(t *testing.T) {
 	require.Equal(t, "dev", pr.AuthorLogin)
 }
 
+func TestClosePR(t *testing.T) {
+	var gotBody map[string]any
+	target, _ := newGitHubTarget(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "/api/v3/repos/octo/charts/pulls/5", r.URL.Path)
+		require.Equal(t, http.MethodPatch, r.Method)
+		body, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		require.NoError(t, json.Unmarshal(body, &gotBody))
+		_ = json.NewEncoder(w).Encode(map[string]any{"number": 5, "state": "closed"})
+	}))
+
+	require.NoError(t, target.ClosePR(context.Background(), 5))
+	require.Equal(t, "closed", gotBody["state"])
+}
+
+func TestClosePRNotFoundMentionsPermissions(t *testing.T) {
+	target, _ := newGitHubTarget(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_ = json.NewEncoder(w).Encode(map[string]any{"message": "Not Found"})
+	}))
+
+	err := target.ClosePR(context.Background(), 5)
+	require.Error(t, err)
+	require.ErrorIs(t, err, forges.ErrNotFound)
+	require.Contains(t, err.Error(), "write access")
+}
+
+func TestCommentPR(t *testing.T) {
+	var gotBody map[string]any
+	target, _ := newGitHubTarget(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Comments go through the Issues API, not the pulls path.
+		require.Equal(t, "/api/v3/repos/octo/charts/issues/5/comments", r.URL.Path)
+		require.Equal(t, http.MethodPost, r.Method)
+		body, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		require.NoError(t, json.Unmarshal(body, &gotBody))
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": 1, "body": gotBody["body"]})
+	}))
+
+	require.NoError(t, target.CommentPR(context.Background(), 5, "merged locally as abc123"))
+	require.Equal(t, "merged locally as abc123", gotBody["body"])
+}
+
+func TestCommentPRBadCredentialsNamesTokenSource(t *testing.T) {
+	target, _ := newGitHubTarget(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]any{"message": "Bad credentials"})
+	}))
+	target.TokenSource = "gh auth token"
+
+	err := target.CommentPR(context.Background(), 5, "body")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "401")
+	require.Contains(t, err.Error(), "gh auth token")
+}
+
 func TestPathExistsOnBranch(t *testing.T) {
 	target, _ := newGitHubTarget(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, "/api/v3/repos/octo/charts/contents/apps/myapp/v1.0.0/r1", r.URL.Path)

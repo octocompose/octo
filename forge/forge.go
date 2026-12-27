@@ -264,6 +264,43 @@ func (t *Target) GetPR(ctx context.Context, number int) (*PRInfo, error) {
 	return toPRInfo(pr), nil
 }
 
+// ClosePR closes a pull request without merging it.
+func (t *Target) ClosePR(ctx context.Context, number int) error {
+	err := t.Forge.PullRequests().Close(ctx, t.Owner, t.Repo, number)
+	if err != nil {
+		return t.prWriteError("closing", number, err)
+	}
+	return nil
+}
+
+// CommentPR posts a comment on a pull request.
+func (t *Target) CommentPR(ctx context.Context, number int, body string) error {
+	_, err := t.Forge.PullRequests().CreateComment(ctx, t.Owner, t.Repo, number, body)
+	if err != nil {
+		return t.prWriteError("commenting on", number, err)
+	}
+	return nil
+}
+
+// prWriteError decorates a failed PR write with the token hints OpenPR gives.
+func (t *Target) prWriteError(op string, number int, err error) error {
+	if errors.Is(err, forges.ErrNotFound) {
+		return fmt.Errorf("%s PR #%d on %s/%s: not found - the token needs write access to %s/%s (underlying error: %w)",
+			op, number, t.Owner, t.Repo, t.Owner, t.Repo, err)
+	}
+	if isUnauthorized(err) {
+		src := t.TokenSource
+		if src == "" {
+			src = "the configured token"
+		} else {
+			src = "the token from " + src
+		}
+		return fmt.Errorf("%s PR #%d on %s/%s: 401 Bad credentials - %s was rejected (underlying error: %w)",
+			op, number, t.Owner, t.Repo, src, err)
+	}
+	return fmt.Errorf("%s PR #%d on %s/%s: %w", op, number, t.Owner, t.Repo, err)
+}
+
 // PathExistsOnBranch reports whether path exists at the given branch ref.
 func (t *Target) PathExistsOnBranch(ctx context.Context, branch string, path string) (bool, error) {
 	_, err := t.Forge.Files().Get(ctx, t.Owner, t.Repo, path, branch)
