@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os/exec"
 	"path"
 	"slices"
 	"strings"
@@ -283,6 +284,24 @@ func treeHashAt(repo *git.Repository, rev string, subPath string) (Hash, error) 
 	return Hash(entry.Hash.String()), nil
 }
 
+// commitSigner returns the commit signer for dir's user.signingkey. The
+// private key is parsed in-process when Go can load it; when it cannot
+// (FIDO2 security keys hold only a handle for the hardware token, and
+// passphrase-protected keys need a prompt), signing falls back to
+// ssh-keygen -Y sign - the same subprocess the git CLI uses, which talks to
+// the token or asks for the passphrase itself.
+func commitSigner(dir string) (git.Signer, error) {
+	key, err := signingKeyPath(dir)
+	if err != nil {
+		return nil, err
+	}
+	signer, loadErr := loadSSHSigner(key)
+	if loadErr == nil {
+		return sshCommitSigner{signer: signer}, nil
+	}
+	return sshKeygenSigner{key: key, loadErr: loadErr}, nil
+}
+
 // CommitSigned creates an SSH-signed commit on HEAD with the staged index
 // (git commit -S -m msg), reading user.signingkey, user.name, and user.email
 // from the git config of dir. The caller stages; nothing is auto-staged.
@@ -311,7 +330,7 @@ func CommitSigned(ctx context.Context, dir string, msg string, parents ...string
 	if err != nil {
 		return "", fmt.Errorf("opening worktree %s: %w", dir, err)
 	}
-	signer, err := loadSSHSigner(dir)
+	signer, err := commitSigner(dir)
 	if err != nil {
 		return "", err
 	}
@@ -341,7 +360,7 @@ func CommitSigned(ctx context.Context, dir string, msg string, parents ...string
 		Author:    sig,
 		Committer: sig,
 		Parents:   parentHashes,
-		Signer:    sshCommitSigner{signer: signer},
+		Signer:    signer,
 	})
 	if err != nil {
 		return "", fmt.Errorf("creating signed commit: %w", err)
@@ -466,4 +485,31 @@ func (s sshCommitSigner) Sign(_ context.Context, message io.Reader) ([]byte, err
 	out.WriteString("-----END SSH SIGNATURE-----\n")
 
 	return out.Bytes(), nil
+}
+
+// sshKeygenSigner signs commit payloads by execing ssh-keygen -Y sign, which
+// produces the same SSHSIG armor sshCommitSigner builds in-process. It covers
+// keys Go cannot parse: FIDO2 security keys (sk-ssh-ed25519@openssh.com),
+// whose private key file holds only a handle for the hardware token, and
+// passphrase-protected keys.
+type sshKeygenSigner struct {
+	key     string // user.signingkey path with ~ expanded; ssh-keygen resolves a .pub path itself
+	loadErr error  // why the in-process load failed; joined into sign errors
+}
+
+func (s sshKeygenSigner) Sign(ctx context.Context, message io.Reader) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "ssh-keygen", "-Y", "sign", "-n", "git", "-f", s.key) //nolint:gosec // key path comes from the user's own git config
+	cmd.Stdin = message
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err == nil {
+		return out, nil
+	}
+	signErr := fmt.Errorf("ssh-keygen -Y sign -f %s: %w", s.key, err)
+	detail := strings.TrimSpace(stderr.String())
+	if detail != "" {
+		signErr = fmt.Errorf("%w: %s", signErr, detail)
+	}
+	return nil, errors.Join(s.loadErr, signErr)
 }

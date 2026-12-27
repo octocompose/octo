@@ -791,6 +791,22 @@ func newTestKeyPair(t *testing.T) (string, ssh.Signer) {
 	return keyPath, signer
 }
 
+// newEncryptedTestKeyPair writes a passphrase-protected private key that
+// ssh.ParsePrivateKey refuses to load without the passphrase, plus its .pub.
+func newEncryptedTestKeyPair(t *testing.T, passphrase string) (string, ssh.Signer) {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	signer, err := ssh.NewSignerFromKey(priv)
+	require.NoError(t, err)
+	block, err := ssh.MarshalPrivateKeyWithPassphrase(priv, "", []byte(passphrase))
+	require.NoError(t, err)
+	keyPath := filepath.Join(t.TempDir(), "id_ed25519")
+	require.NoError(t, os.WriteFile(keyPath, pem.EncodeToMemory(block), 0o600))
+	require.NoError(t, os.WriteFile(keyPath+".pub", ssh.MarshalAuthorizedKey(signer.PublicKey()), 0o600))
+	return keyPath, signer
+}
+
 func commitSignedFile(ctx context.Context, t *testing.T, dir string) string {
 	t.Helper()
 	writeFile(t, dir, "file.txt", "hello\n")
@@ -873,4 +889,57 @@ func TestCommitSignedSigningKeyResolution(t *testing.T) {
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "loading private key")
 	})
+}
+
+// askpassScript writes an SSH_ASKPASS program echoing passphrase and points
+// the environment at it. SSH_ASKPASS_REQUIRE=force keeps ssh-keygen off
+// /dev/tty so tests never prompt on the developer's terminal.
+func askpassScript(t *testing.T, passphrase string) {
+	t.Helper()
+	script := filepath.Join(t.TempDir(), "askpass.sh")
+	require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\necho "+passphrase+"\n"), 0o700))
+	t.Setenv("SSH_ASKPASS", script)
+	t.Setenv("SSH_ASKPASS_REQUIRE", "force")
+	t.Setenv("DISPLAY", ":0")
+}
+
+func TestCommitSignedFallsBackToSSHKeygen(t *testing.T) {
+	ctx := context.Background()
+	dir := initTestRepo(t)
+	keyPath, signer := newEncryptedTestKeyPair(t, "secretpw")
+	setRepoUserConfig(t, dir, keyPath)
+	askpassScript(t, "secretpw")
+
+	sha := commitSignedFile(ctx, t, dir)
+	c, err := octogit.VerifySignature(ctx, octogit.Config{Dir: dir}, sha)
+	require.NoError(t, err)
+	require.Equal(t, ssh.FingerprintSHA256(signer.PublicKey()), c.Fingerprint)
+}
+
+func TestCommitSignedInProcessKeyNeedsNoSSHKeygen(t *testing.T) {
+	ctx := context.Background()
+	dir := initTestRepo(t)
+	keyPath, signer := newTestKeyPair(t)
+	setRepoUserConfig(t, dir, keyPath)
+	t.Setenv("PATH", t.TempDir()) // no ssh-keygen on PATH
+
+	sha := commitSignedFile(ctx, t, dir)
+	c, err := octogit.VerifySignature(ctx, octogit.Config{Dir: dir}, sha)
+	require.NoError(t, err)
+	require.Equal(t, ssh.FingerprintSHA256(signer.PublicKey()), c.Fingerprint)
+}
+
+func TestCommitSignedFallbackFailureJoinsLoadError(t *testing.T) {
+	ctx := context.Background()
+	dir := initTestRepo(t)
+	keyPath, _ := newEncryptedTestKeyPair(t, "secretpw")
+	setRepoUserConfig(t, dir, keyPath)
+	askpassScript(t, "wrongpw") // ssh-keygen cannot decrypt either
+
+	writeFile(t, dir, "file.txt", "hello\n")
+	require.NoError(t, octogit.StageAll(ctx, dir))
+	_, err := octogit.CommitSigned(ctx, dir, "genesis")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "loading private key")
+	require.Contains(t, err.Error(), "ssh-keygen")
 }

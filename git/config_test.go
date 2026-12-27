@@ -7,6 +7,7 @@ import (
 
 	"github.com/go-git/go-git/v6"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/ssh"
 
 	octogit "github.com/octocompose/octo/git"
 )
@@ -147,4 +148,45 @@ func TestConfigValueLocalWinsOverGlobal(t *testing.T) {
 	name, err := octogit.ConfigValue(dir, "user.name")
 	require.NoError(t, err)
 	require.Equal(t, "Local User", name)
+}
+
+func TestSignerFingerprintFallsBackToPublicKey(t *testing.T) {
+	t.Run("public key path, private key not parseable in-process", func(t *testing.T) {
+		dir := initTestRepo(t)
+		keyPath, signer := newEncryptedTestKeyPair(t, "secretpw")
+		setRepoUserConfig(t, dir, keyPath+".pub")
+
+		fp, err := octogit.SignerFingerprint(dir)
+		require.NoError(t, err)
+		require.Equal(t, ssh.FingerprintSHA256(signer.PublicKey()), fp)
+	})
+
+	t.Run("private key path, private key not parseable in-process", func(t *testing.T) {
+		dir := initTestRepo(t)
+		keyPath, signer := newEncryptedTestKeyPair(t, "secretpw")
+		setRepoUserConfig(t, dir, keyPath)
+
+		fp, err := octogit.SignerFingerprint(dir)
+		require.NoError(t, err)
+		require.Equal(t, ssh.FingerprintSHA256(signer.PublicKey()), fp)
+	})
+
+	t.Run("parseable private key unchanged", func(t *testing.T) {
+		dir := initTestRepo(t)
+		keyPath, signer := newTestKeyPair(t)
+		setRepoUserConfig(t, dir, keyPath)
+
+		fp, err := octogit.SignerFingerprint(dir)
+		require.NoError(t, err)
+		require.Equal(t, ssh.FingerprintSHA256(signer.PublicKey()), fp)
+	})
+
+	t.Run("missing key fails", func(t *testing.T) {
+		dir := initTestRepo(t)
+		setRepoUserConfig(t, dir, filepath.Join(t.TempDir(), "absent"))
+
+		_, err := octogit.SignerFingerprint(dir)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "loading private key")
+	})
 }

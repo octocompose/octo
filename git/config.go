@@ -321,17 +321,16 @@ func ValidateBranchName(name string) error {
 	return plumbing.ValidateBranchName(name)
 }
 
-// loadSSHSigner reads user.signingkey from the merged config of dir and
-// returns an SSH signer for the private key file. A ".pub" suffix is stripped
-// like ssh-keygen does when signing with a public key file.
-func loadSSHSigner(dir string) (ssh.Signer, error) {
+// signingKeyPath returns the user.signingkey value configured for dir as a
+// file path with ~ expanded.
+func signingKeyPath(dir string) (string, error) {
 	key, err := ConfigValue(dir, "user.signingkey")
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	key = strings.TrimSpace(key)
 	if key == "" {
-		return nil, fmt.Errorf("git user.signingkey is not configured")
+		return "", fmt.Errorf("git user.signingkey is not configured")
 	}
 	if strings.HasPrefix(key, "~/") {
 		home, err := os.UserHomeDir()
@@ -339,9 +338,16 @@ func loadSSHSigner(dir string) (ssh.Signer, error) {
 			key = filepath.Join(home, key[2:])
 		}
 	}
-	candidates := []string{key}
-	if strings.HasSuffix(key, ".pub") {
-		candidates = append(candidates, strings.TrimSuffix(key, ".pub"))
+	return key, nil
+}
+
+// loadSSHSigner parses the private key at path and returns an SSH signer for
+// it. A ".pub" suffix is stripped like ssh-keygen does when signing with a
+// public key file.
+func loadSSHSigner(path string) (ssh.Signer, error) {
+	candidates := []string{path}
+	if strings.HasSuffix(path, ".pub") {
+		candidates = append(candidates, strings.TrimSuffix(path, ".pub"))
 	}
 	var errs error
 	for _, candidate := range candidates {
@@ -357,17 +363,47 @@ func loadSSHSigner(dir string) (ssh.Signer, error) {
 		}
 		return signer, nil
 	}
-	return nil, fmt.Errorf("loading private key for user.signingkey %q: %w", key, errs)
+	return nil, fmt.Errorf("loading private key for user.signingkey %q: %w", path, errs)
+}
+
+// loadPublicKey parses the public key at path, falling back to path+".pub"
+// when path itself is not a public key file.
+func loadPublicKey(path string) (ssh.PublicKey, error) {
+	var errs error
+	for _, candidate := range []string{path, path + ".pub"} {
+		data, err := os.ReadFile(candidate)
+		if err != nil {
+			errs = errors.Join(errs, err)
+			continue
+		}
+		pub, _, _, _, err := ssh.ParseAuthorizedKey(data) //nolint:dogsled // ssh.ParseAuthorizedKey returns 5 values
+		if err != nil {
+			errs = errors.Join(errs, fmt.Errorf("parsing %s: %w", candidate, err))
+			continue
+		}
+		return pub, nil
+	}
+	return nil, fmt.Errorf("loading public key for user.signingkey %q: %w", path, errs)
 }
 
 // SignerFingerprint returns the SHA256 fingerprint of the public key belonging
-// to the private key configured as user.signingkey for dir.
+// to the signing key configured as user.signingkey for dir. When the private
+// key cannot be parsed in-process (FIDO2 security keys, passphrase-protected
+// keys), the fingerprint comes from the public key file instead.
 func SignerFingerprint(dir string) (string, error) {
-	signer, err := loadSSHSigner(dir)
+	key, err := signingKeyPath(dir)
 	if err != nil {
 		return "", err
 	}
-	return ssh.FingerprintSHA256(signer.PublicKey()), nil
+	signer, loadErr := loadSSHSigner(key)
+	if loadErr == nil {
+		return ssh.FingerprintSHA256(signer.PublicKey()), nil
+	}
+	pub, err := loadPublicKey(key)
+	if err != nil {
+		return "", errors.Join(loadErr, err)
+	}
+	return ssh.FingerprintSHA256(pub), nil
 }
 
 // forceSSHFormat overwrites gpg.format with "ssh" in the repository's local
