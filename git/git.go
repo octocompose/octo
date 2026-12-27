@@ -315,8 +315,14 @@ func CommitSigned(ctx context.Context, dir string, msg string, parents ...string
 	if err != nil {
 		return "", err
 	}
-	name := ConfigValue(dir, "user.name")
-	email := ConfigValue(dir, "user.email")
+	name, err := ConfigValue(dir, "user.name")
+	if err != nil {
+		return "", err
+	}
+	email, err := ConfigValue(dir, "user.email")
+	if err != nil {
+		return "", err
+	}
 	if name == "" || email == "" {
 		return "", fmt.Errorf("git user.name and user.email are required to commit")
 	}

@@ -5,43 +5,151 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	git "github.com/go-git/go-git/v6"
 	"github.com/go-git/go-git/v6/config"
 	"github.com/go-git/go-git/v6/plumbing"
-	_ "github.com/go-git/go-git/v6/x/plugin" // registers the default ConfigLoader (env-aware)
-	xconfig "github.com/go-git/go-git/v6/x/plugin/config"
+	_ "github.com/go-git/go-git/v6/x/plugin" // registers go-git's default ConfigLoader for go-git internals
 	"golang.org/x/crypto/ssh"
 )
 
-// loadScopedConfig loads a non-local config scope through go-git's default
-// ConfigLoader source, which translates GIT_CONFIG_GLOBAL / GIT_CONFIG_SYSTEM
-// / GIT_CONFIG_NOSYSTEM the way git itself does.
-func loadScopedConfig(scope config.Scope) *config.Config {
-	st, err := xconfig.NewAuto().Load(scope)
+// readConfigFile parses one git config file. A missing file yields nil, nil:
+// git skips config files that do not exist. Read and parse errors are
+// returned - swallowing them into an empty config makes a broken or
+// unreadable config file indistinguishable from an unconfigured key.
+func readConfigFile(path string) (*config.Config, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return config.NewConfig()
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("reading config %s: %w", path, err)
 	}
-	cfg, err := st.Config()
+	cfg := config.NewConfig()
+	if err := cfg.Unmarshal(data); err != nil {
+		return nil, fmt.Errorf("parsing config %s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// loadConfigFiles reads paths in order and merges them so that later files
+// win per key, the way git merges its config files.
+func loadConfigFiles(paths []string) (*config.Config, error) {
+	configs := make([]*config.Config, 0, len(paths))
+	for _, p := range paths {
+		cfg, err := readConfigFile(p)
+		if err != nil {
+			return nil, err
+		}
+		if cfg != nil {
+			configs = append(configs, cfg)
+		}
+	}
+	if len(configs) == 0 {
+		return config.NewConfig(), nil
+	}
+	merged := config.Merge(configs...)
+	return &merged, nil
+}
+
+// globalConfigPaths returns the global config files in git's read order: the
+// XDG config first, then ~/.gitconfig, so ~/.gitconfig wins per key. Git
+// reads both and merges them; they are not alternatives. GIT_CONFIG_GLOBAL
+// replaces both, and set to "" it disables global config entirely.
+func globalConfigPaths() ([]string, error) {
+	if path, ok := os.LookupEnv("GIT_CONFIG_GLOBAL"); ok {
+		if path == "" {
+			return nil, nil
+		}
+		return []string{path}, nil
+	}
+	home, err := os.UserHomeDir()
 	if err != nil {
-		return config.NewConfig()
+		return nil, fmt.Errorf("resolving home directory: %w", err)
 	}
-	return cfg
+	xdgHome := os.Getenv("XDG_CONFIG_HOME")
+	if xdgHome == "" {
+		if runtime.GOOS == "windows" && os.Getenv("APPDATA") != "" {
+			xdgHome = os.Getenv("APPDATA")
+		} else {
+			xdgHome = filepath.Join(home, ".config")
+		}
+	}
+	return []string{
+		filepath.Join(xdgHome, "git", "config"),
+		filepath.Join(home, ".gitconfig"),
+	}, nil
+}
+
+// systemConfigPaths returns the system config file. GIT_CONFIG_NOSYSTEM
+// disables it; GIT_CONFIG_SYSTEM replaces the default path, and set to ""
+// disables it too.
+func systemConfigPaths() []string {
+	if v := os.Getenv("GIT_CONFIG_NOSYSTEM"); v != "" {
+		switch strings.ToLower(v) {
+		case "0", "false", "no", "off":
+		default:
+			return nil
+		}
+	}
+	if path, ok := os.LookupEnv("GIT_CONFIG_SYSTEM"); ok {
+		if path == "" {
+			return nil
+		}
+		return []string{path}
+	}
+	if runtime.GOOS == "windows" {
+		if pf := os.Getenv("PROGRAMFILES"); pf != "" {
+			return []string{filepath.Join(pf, "Git", "etc", "gitconfig")}
+		}
+		return nil
+	}
+	return []string{"/etc/gitconfig"}
+}
+
+// loadScopedConfig loads one non-local config scope from its files, merged in
+// git's order (later files win per key). The files are read with plain os
+// calls rather than go-git's default ConfigLoader: that loader goes through a
+// billy filesystem backed by os.Root, which refuses absolute symlinks, so a
+// home-manager symlinked ~/.config/git/config was unreadable and the error
+// was swallowed into an empty config.
+func loadScopedConfig(scope config.Scope) (*config.Config, error) {
+	var paths []string
+	switch scope {
+	case config.GlobalScope:
+		var err error
+		paths, err = globalConfigPaths()
+		if err != nil {
+			return nil, err
+		}
+	case config.SystemScope:
+		paths = systemConfigPaths()
+	default:
+		return nil, fmt.Errorf("unsupported config scope: %d", scope)
+	}
+	return loadConfigFiles(paths)
 }
 
 // scopedConfig returns the repository config merged over global and system
-// config via the registered ConfigLoader plugin (env-aware).
-func scopedConfig(repo *git.Repository) *config.Config {
-	cfg, err := repo.ConfigScoped(config.SystemScope)
+// config (local wins per key), reading every file itself instead of through
+// go-git's ConfigLoader plugin.
+func scopedConfig(repo *git.Repository) (*config.Config, error) {
+	local, err := repo.Config()
 	if err != nil {
-		local, localErr := repo.Config()
-		if localErr != nil {
-			return config.NewConfig()
-		}
-		return local
+		return nil, fmt.Errorf("reading local config: %w", err)
 	}
-	return cfg
+	global, err := loadScopedConfig(config.GlobalScope)
+	if err != nil {
+		return nil, err
+	}
+	system, err := loadScopedConfig(config.SystemScope)
+	if err != nil {
+		return nil, err
+	}
+	merged := config.Merge(system, global, local)
+	return &merged, nil
 }
 
 // rawRemoteURL reads the un-rewritten remote.<name>.url from the local config.
@@ -55,9 +163,9 @@ func rawRemoteURL(repo *git.Repository, name string) string {
 
 // applyInsteadOf rewrites rawURL with url.<base>.insteadOf rules from the
 // repository at dir (when openable), plus global and system config.
-func applyInsteadOf(dir string, rawURL string) string {
+func applyInsteadOf(dir string, rawURL string) (string, error) {
 	if rawURL == "" {
-		return ""
+		return "", nil
 	}
 	var rules []*config.URL
 	collect := func(cfg *config.Config) {
@@ -66,10 +174,22 @@ func applyInsteadOf(dir string, rawURL string) string {
 		}
 	}
 	if repo, err := openRepo(dir); err == nil {
-		collect(scopedConfig(repo))
+		cfg, err := scopedConfig(repo)
+		if err != nil {
+			return "", err
+		}
+		collect(cfg)
 	} else {
-		collect(loadScopedConfig(config.GlobalScope))
-		collect(loadScopedConfig(config.SystemScope))
+		global, err := loadScopedConfig(config.GlobalScope)
+		if err != nil {
+			return "", err
+		}
+		collect(global)
+		system, err := loadScopedConfig(config.SystemScope)
+		if err != nil {
+			return "", err
+		}
+		collect(system)
 	}
 	// Longest matching insteadOf wins, like git.
 	best := ""
@@ -84,46 +204,59 @@ func applyInsteadOf(dir string, rawURL string) string {
 		for _, u := range rules {
 			for _, prefix := range u.InsteadOfs {
 				if prefix == best {
-					return u.Name + strings.TrimPrefix(rawURL, prefix)
+					return u.Name + strings.TrimPrefix(rawURL, prefix), nil
 				}
 			}
 		}
 	}
-	return rawURL
+	return rawURL, nil
 }
 
 // ConfigValue returns a git config value for dir ("" when unset), reading the
 // repo config merged over global and system config (git config --get key).
-// An empty dir reads only global and system config.
-func ConfigValue(dir string, key string) string {
+// An empty dir reads only global and system config. Config read and parse
+// errors are returned: a broken config file must not look like an unset key.
+func ConfigValue(dir string, key string) (string, error) {
 	var repo *git.Repository
 	if dir != "" {
 		repo, _ = openRepo(dir)
 	}
 	var cfg *config.Config
 	if repo != nil {
-		cfg = scopedConfig(repo)
+		var err error
+		cfg, err = scopedConfig(repo)
+		if err != nil {
+			return "", err
+		}
 	} else {
-		merged := config.Merge(config.NewConfig(), loadScopedConfig(config.SystemScope), loadScopedConfig(config.GlobalScope))
+		system, err := loadScopedConfig(config.SystemScope)
+		if err != nil {
+			return "", err
+		}
+		global, err := loadScopedConfig(config.GlobalScope)
+		if err != nil {
+			return "", err
+		}
+		merged := config.Merge(system, global)
 		cfg = &merged
 	}
 	switch key {
 	case "user.name":
-		return cfg.User.Name
+		return cfg.User.Name, nil
 	case "user.email":
-		return cfg.User.Email
+		return cfg.User.Email, nil
 	case "user.signingkey":
-		return cfg.User.SigningKey
+		return cfg.User.SigningKey, nil
 	case "gpg.format":
-		return cfg.GPG.Format
+		return cfg.GPG.Format, nil
 	}
 	if strings.HasPrefix(key, "remote.") && strings.HasSuffix(key, ".url") {
 		name := strings.TrimSuffix(strings.TrimPrefix(key, "remote."), ".url")
 		if repo != nil {
-			return rawRemoteURL(repo, name)
+			return rawRemoteURL(repo, name), nil
 		}
 	}
-	return ""
+	return "", nil
 }
 
 // ShowToplevel returns the absolute git root of the repository containing dir.
@@ -151,13 +284,13 @@ func RemoteURLRaw(dir string, remote string) string {
 
 // TransportURL resolves remote's raw URL through url.insteadOf rules from the
 // repo at dir plus global/system config (the URL git would actually use).
-func TransportURL(dir string, remote string) string {
+func TransportURL(dir string, remote string) (string, error) {
 	return applyInsteadOf(dir, RemoteURLRaw(dir, remote))
 }
 
 // RewriteURL applies url.insteadOf rules from the repo at configDir (when
 // openable) plus global/system config to rawURL, returning the transport URL.
-func RewriteURL(configDir string, rawURL string) string {
+func RewriteURL(configDir string, rawURL string) (string, error) {
 	return applyInsteadOf(configDir, rawURL)
 }
 
@@ -192,7 +325,11 @@ func ValidateBranchName(name string) error {
 // returns an SSH signer for the private key file. A ".pub" suffix is stripped
 // like ssh-keygen does when signing with a public key file.
 func loadSSHSigner(dir string) (ssh.Signer, error) {
-	key := strings.TrimSpace(ConfigValue(dir, "user.signingkey"))
+	key, err := ConfigValue(dir, "user.signingkey")
+	if err != nil {
+		return nil, err
+	}
+	key = strings.TrimSpace(key)
 	if key == "" {
 		return nil, fmt.Errorf("git user.signingkey is not configured")
 	}

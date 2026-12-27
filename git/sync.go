@@ -57,9 +57,13 @@ func syncRepo(ctx context.Context, cacheDir string, repo string, cloneURL string
 
 	_, err = os.Stat(gitDir)
 	if err != nil {
+		transportURL, err := applyInsteadOf("", cloneURL)
+		if err != nil {
+			return "", "", "", err
+		}
 		// go-git has no partial-clone filters: plain full clone, no checkout.
 		cloneOpts := &git.CloneOptions{
-			URL:        applyInsteadOf("", cloneURL),
+			URL:        transportURL,
 			NoCheckout: true,
 			Tags:       plumbing.TagFollowing,
 		}
