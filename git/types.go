@@ -27,6 +27,8 @@ var (
 	ErrPinMismatch = errors.New("signing tree hash does not match pin")
 	// ErrUnauthorizedStoreEdit reports a signing/ or _acl edit not signed by a maintainer.
 	ErrUnauthorizedStoreEdit = errors.New("store edit requires a maintainer signature")
+	// ErrUnauthorizedCommit reports a history commit not signed by a signer-role key.
+	ErrUnauthorizedCommit = errors.New("commit requires a signer signature")
 	// ErrTimestampSkew reports a commit timestamp outside the allowed skew window.
 	ErrTimestampSkew = errors.New("commit timestamp skew exceeds limit")
 	// ErrLeaseRejected reports a push whose remote branch moved since the last fetch.

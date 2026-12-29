@@ -30,8 +30,13 @@ func TestVerifyHookCLI(t *testing.T) {
 
 	now := time.Now().UTC()
 	cfg := octogit.Config{Dir: dir}
+	// Dual-registered like the octoctl scaffold: maintainer for the genesis
+	// store edit, signer for the history commits below.
 	require.NoError(t, octogit.AddKey(cfg, octogit.Key{
 		Role: "maintainer", UUID: "alice", Version: 1, Pub: pubLine,
+	}))
+	require.NoError(t, octogit.AddKey(cfg, octogit.Key{
+		Role: "signer", UUID: "alice", Version: 1, Pub: pubLine,
 	}))
 	c0, err := octogit.CommitSignedWith(ctx, cfg, signer, octogit.Author{Name: "Alice", Email: "a@b.c", When: now}, "init")
 	require.NoError(t, err)

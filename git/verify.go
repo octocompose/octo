@@ -137,7 +137,11 @@ func Verify(ctx context.Context, cfg Config, oldRev, newRev string) (Result, err
 			return Result{}, err
 		}
 		if len(chain) == 0 {
-			verified, err := verifyCommitAgainstKeys(cfg, oldInfo, mergeKeys(activeKeys, cfg.Inherited), time.Time{}, false)
+			touchesStore, err := commitTouchesPaths(repo, oldInfo.sha, storePaths)
+			if err != nil {
+				return Result{}, err
+			}
+			verified, err := verifyCommitAgainstKeys(cfg, oldInfo, mergeKeys(activeKeys, cfg.Inherited), time.Time{}, touchesStore)
 			if err != nil {
 				return Result{}, fmt.Errorf("commit %s: %w", oldInfo.sha, err)
 			}
@@ -290,7 +294,7 @@ func FirstRevoke(ctx context.Context, cfg Config, rev string, fingerprint string
 	return time.Time{}, fmt.Errorf("%w: no prior revocation commit found for %s in %s", ErrInvalidRevocation, fingerprint, rev)
 }
 
-func verifyCommitAgainstKeys(cfg Config, info gitCommitInfo, keys Keys, parentTime time.Time, requireMaintainer bool) (Commit, error) {
+func verifyCommitAgainstKeys(cfg Config, info gitCommitInfo, keys Keys, parentTime time.Time, storeEdit bool) (Commit, error) {
 	if len(keys) == 0 {
 		return Commit{}, ErrNoKeys
 	}
@@ -312,14 +316,23 @@ func verifyCommitAgainstKeys(cfg Config, info gitCommitInfo, keys Keys, parentTi
 	}
 
 	fp := ssh.FingerprintSHA256(pubKey)
+	want, other := "signer", "maintainer"
+	if storeEdit {
+		want, other = "maintainer", "signer"
+	}
 	var matched *Key
 	var sawRevoked bool
+	var sawOther bool
 	for i := range keys {
 		k := &keys[i]
 		if k.Fingerprint != fp {
 			continue
 		}
-		if k.Role != "maintainer" && k.Role != "signer" {
+		if k.Role == other {
+			sawOther = true
+			continue
+		}
+		if k.Role != want {
 			continue
 		}
 		// Anti-backdating: once a key is expired/revoked at parentTime, no
@@ -328,21 +341,22 @@ func verifyCommitAgainstKeys(cfg Config, info gitCommitInfo, keys Keys, parentTi
 			sawRevoked = true
 			continue
 		}
-		if matched == nil || (matched.Role != "maintainer" && k.Role == "maintainer") {
-			matched = k
-		}
+		matched = k
+		break
 	}
 
 	if matched == nil {
 		if sawRevoked {
 			return Commit{}, fmt.Errorf("%w: %s", ErrRevokedSigner, fp)
 		}
+		if sawOther {
+			if storeEdit {
+				return Commit{}, fmt.Errorf("%w: %s has role %q", ErrUnauthorizedStoreEdit, fp, other)
+			}
+			return Commit{}, fmt.Errorf("%w: %s has role %q", ErrUnauthorizedCommit, fp, other)
+		}
 
 		return Commit{}, fmt.Errorf("%w: %s", ErrUntrustedSigner, fp)
-	}
-
-	if requireMaintainer && matched.Role != "maintainer" {
-		return Commit{}, fmt.Errorf("%w: %s has role %q", ErrUnauthorizedStoreEdit, fp, matched.Role)
 	}
 
 	return Commit{

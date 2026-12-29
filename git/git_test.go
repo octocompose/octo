@@ -194,6 +194,94 @@ func TestVerifyGenesisIncrementalAndStoreRules(t *testing.T) {
 	require.ErrorIs(t, err, octogit.ErrHistoryRewritten)
 }
 
+func TestVerifyRoleSplitHistoryNeedsSignerStoreNeedsMaintainer(t *testing.T) {
+	ctx := context.Background()
+	dir := initTestRepo(t)
+	maint := newTestIdentity(t)
+	dual := newTestIdentity(t)
+	carol := newTestIdentity(t)
+
+	t0 := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	cfg := octogit.Config{Dir: dir, Now: func() time.Time { return t0 }}
+
+	// Commit 0: maintainer-only alice plus dual-registered bob (one UUID, both roles).
+	require.NoError(t, octogit.AddKey(cfg, octogit.Key{Role: "maintainer", UUID: "alice", Version: 1, Pub: maint.pubLine}))
+	require.NoError(t, octogit.AddKey(cfg, octogit.Key{Role: "maintainer", UUID: "bob", Version: 1, Pub: dual.pubLine}))
+	require.NoError(t, octogit.AddKey(cfg, octogit.Key{Role: "signer", UUID: "bob", Version: 1, Pub: dual.pubLine}))
+	c0, err := octogit.CommitSignedWith(ctx, cfg, maint.signer, authorAt(t0), "init")
+	require.NoError(t, err)
+
+	// Genesis is a store edit: maintainer attribution.
+	res0, err := octogit.Verify(ctx, cfg, "", c0)
+	require.NoError(t, err)
+	require.Equal(t, "maintainer", res0.Commit.Role)
+	require.Equal(t, "alice", res0.Commit.UUID)
+
+	// History commit signed by the maintainer-only key is rejected.
+	writeFile(t, dir, "settings/dns", "1.1.1.1\n")
+	cBad, err := octogit.CommitSignedWith(ctx, cfg, maint.signer, authorAt(t0.Add(time.Minute)), "maintainer signs history")
+	require.NoError(t, err)
+	_, err = octogit.Verify(ctx, cfg, "", cBad)
+	require.ErrorIs(t, err, octogit.ErrUnauthorizedCommit)
+
+	// History commit signed by the dual key verifies with signer attribution.
+	writeFile(t, dir, "settings/dns", "9.9.9.9\n")
+	c1, err := octogit.CommitSignedWith(ctx, cfg, dual.signer, authorAt(t0.Add(2*time.Minute)), "dual signs history", c0)
+	require.NoError(t, err)
+	res1, err := octogit.Verify(ctx, cfg, "", c1)
+	require.NoError(t, err)
+	require.Equal(t, "signer", res1.Commit.Role)
+	require.Equal(t, "bob", res1.Commit.UUID)
+
+	// Store edit signed by the dual key verifies with maintainer attribution.
+	require.NoError(t, octogit.AddKey(cfg, octogit.Key{Role: "signer", UUID: "carol", Version: 1, Pub: carol.pubLine}))
+	c2, err := octogit.CommitSignedWith(ctx, cfg, dual.signer, authorAt(t0.Add(3*time.Minute)), "dual edits store")
+	require.NoError(t, err)
+	res2, err := octogit.Verify(ctx, cfg, "", c2)
+	require.NoError(t, err)
+	require.Equal(t, "maintainer", res2.Commit.Role)
+	require.Equal(t, "bob", res2.Commit.UUID)
+}
+
+func TestVerifyDualKeyRevocationIsPerRole(t *testing.T) {
+	ctx := context.Background()
+	dir := initTestRepo(t)
+	dual := newTestIdentity(t)
+	carol := newTestIdentity(t)
+
+	t0 := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	cfg := octogit.Config{Dir: dir, Now: func() time.Time { return t0 }}
+
+	require.NoError(t, octogit.AddKey(cfg, octogit.Key{Role: "maintainer", UUID: "bob", Version: 1, Pub: dual.pubLine}))
+	require.NoError(t, octogit.AddKey(cfg, octogit.Key{Role: "signer", UUID: "bob", Version: 1, Pub: dual.pubLine}))
+	_, err := octogit.CommitSignedWith(ctx, cfg, dual.signer, authorAt(t0), "init dual")
+	require.NoError(t, err)
+
+	// Revoke the signer entry (store edit signed via the maintainer entry).
+	revAt := t0.Add(time.Minute)
+	require.NoError(t, octogit.RevokeKey(cfg, octogit.KeyRef{Role: "signer", UUID: "bob", Version: 1}, revAt, "signing power gone"))
+	c1, err := octogit.CommitSignedWith(ctx, cfg, dual.signer, authorAt(t0.Add(2*time.Minute)), "revoke signer entry")
+	require.NoError(t, err)
+	res1, err := octogit.Verify(ctx, cfg, "", c1)
+	require.NoError(t, err)
+	require.Equal(t, "maintainer", res1.Commit.Role)
+
+	// History signed after the signer-entry revocation is rejected.
+	writeFile(t, dir, "settings/dns", "1.1.1.1\n")
+	c2, err := octogit.CommitSignedWith(ctx, cfg, dual.signer, authorAt(t0.Add(3*time.Minute)), "history after revoke")
+	require.NoError(t, err)
+	_, err = octogit.Verify(ctx, cfg, "", c2)
+	require.ErrorIs(t, err, octogit.ErrRevokedSigner)
+
+	// Store edits still verify via the active maintainer entry.
+	require.NoError(t, octogit.AddKey(cfg, octogit.Key{Role: "signer", UUID: "carol", Version: 1, Pub: carol.pubLine}))
+	c3, err := octogit.CommitSignedWith(ctx, cfg, dual.signer, authorAt(t0.Add(4*time.Minute)), "store edit after revoke", c1)
+	require.NoError(t, err)
+	res3, err := octogit.Verify(ctx, cfg, "", c3)
+	require.NoError(t, err)
+	require.Equal(t, "maintainer", res3.Commit.Role)
+}
+
 func TestVerifyRevocationMonotonicityAndAntiBackdating(t *testing.T) {
 	ctx := context.Background()
 	dir := initTestRepo(t)
@@ -369,9 +457,16 @@ func TestVerifyTreeTopDownAndInheritance(t *testing.T) {
 	ecaPin0, err := octogit.LoadPinHash(ctx, ecaCfg, ecaC0)
 	require.NoError(t, err)
 
-	// Break-glass: root's maintainer commits directly into eca (valid only via inherited keys!).
+	// Break-glass, two steps: root's maintainer key first adds itself as
+	// signer in eca (store edit, valid only via inherited keys), then signs
+	// history via that signer entry.
+	require.NoError(t, octogit.AddKey(ecaCfg, octogit.Key{
+		Role: "signer", UUID: "root-m", Version: 1, Pub: rootMaint.pubLine,
+	}))
+	_, err = octogit.CommitSignedWith(ctx, ecaCfg, rootMaint.signer, authorAt(t0.Add(2*time.Minute)), "root break-glass: add root signer")
+	require.NoError(t, err)
 	writeFile(t, ecaDir, "settings/breakglass", "true\n")
-	ecaC1, err := octogit.CommitSignedWith(ctx, ecaCfg, rootMaint.signer, authorAt(t0.Add(2*time.Minute)), "root break-glass")
+	ecaC2, err := octogit.CommitSignedWith(ctx, ecaCfg, rootMaint.signer, authorAt(t0.Add(3*time.Minute)), "root break-glass: history")
 	require.NoError(t, err)
 
 	// Create europe repo delegating to eca.
@@ -420,9 +515,9 @@ func TestVerifyTreeTopDownAndInheritance(t *testing.T) {
 	require.Equal(t, "root", hops[0].Label)
 	require.Equal(t, "europe", hops[1].Label)
 	require.Equal(t, "eca", hops[2].Label)
-	require.Equal(t, ecaC1, hops[2].SHA)
+	require.Equal(t, ecaC2, hops[2].SHA)
 	// Effective keys include root, europe (including post-commit-0 accessor), and eca.
-	require.Len(t, effectiveKeys, 4)
+	require.Len(t, effectiveKeys, 5)
 
 	// Hostile mirror swaps europe.git for a fake self-signed repo -> ErrPinMismatch!
 	fakeEuDir := initTestRepo(t)
@@ -502,8 +597,13 @@ func TestCallerWorkflowsHostcCLIAndOctohostdRefresh(t *testing.T) {
 	// Child repo for delegation.
 	childDir := initTestRepo(t)
 	childCfg := octogit.Config{Dir: childDir, Now: func() time.Time { return t0 }}
+	// Dual-registered like the octoctl scaffold: maintainer for store edits,
+	// signer for history.
 	require.NoError(t, octogit.AddKey(childCfg, octogit.Key{
 		Role: "maintainer", UUID: "child-m", Version: 1, Pub: childMaint.pubLine,
+	}))
+	require.NoError(t, octogit.AddKey(childCfg, octogit.Key{
+		Role: "signer", UUID: "child-m", Version: 1, Pub: childMaint.pubLine,
 	}))
 	childC0, err := octogit.CommitSignedWith(ctx, childCfg, childMaint.signer, authorAt(t0), "init child")
 	require.NoError(t, err)
