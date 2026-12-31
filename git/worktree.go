@@ -8,6 +8,7 @@ import (
 	git "github.com/go-git/go-git/v6"
 	"github.com/go-git/go-git/v6/config"
 	"github.com/go-git/go-git/v6/plumbing"
+	"github.com/go-git/go-git/v6/plumbing/transport"
 )
 
 // ResetHardTo detaches HEAD at rev and resets index and worktree to it
@@ -186,7 +187,8 @@ func CloneLocal(ctx context.Context, srcDir string, dstDir string) error {
 // PushRef pushes a local ref to a remote branch over the given transport URL.
 // forceWithLease rejects the push when the remote branch moved since the last
 // fetch: the expected old hash comes from the remote-tracking ref of
-// remoteName (copied into this clone), compared against a fresh remote read.
+// remoteName (copied into this clone), compared against a fresh remote read;
+// without a tracking ref the remote branch must not exist.
 // The push itself carries the advertised old hash, which the server
 // compare-and-swaps atomically. go-git's own ForceWithLease option is not
 // used: its client-side check resolves refs/remotes/<name>/<src> locally,
@@ -210,16 +212,20 @@ func PushRef(ctx context.Context, dir string, transportURL string, remoteName st
 		if trackErr != nil && !errors.Is(trackErr, plumbing.ErrReferenceNotFound) {
 			return trackErr
 		}
-		if trackErr == nil {
-			refs, listErr := remote.ListContext(ctx, &git.ListOptions{})
-			if listErr != nil {
-				return fmt.Errorf("reading remote refs for lease: %w", listErr)
+		refs, listErr := remote.ListContext(ctx, &git.ListOptions{})
+		if listErr != nil && !errors.Is(listErr, transport.ErrEmptyRemoteRepository) {
+			return fmt.Errorf("reading remote refs for lease: %w", listErr)
+		}
+		remoteRef := plumbing.ReferenceName("refs/heads/" + remoteBranch)
+		for _, r := range refs {
+			if r.Name() != remoteRef {
+				continue
 			}
-			remoteRef := plumbing.ReferenceName("refs/heads/" + remoteBranch)
-			for _, r := range refs {
-				if r.Name() == remoteRef && r.Hash() != expected.Hash() {
-					return fmt.Errorf("%w: %s is at %s, last fetch saw %s", ErrLeaseRejected, remoteBranch, r.Hash(), expected.Hash())
-				}
+			if trackErr != nil {
+				return fmt.Errorf("%w: %s is at %s and was never fetched here", ErrLeaseRejected, remoteBranch, r.Hash())
+			}
+			if r.Hash() != expected.Hash() {
+				return fmt.Errorf("%w: %s is at %s, last fetch saw %s", ErrLeaseRejected, remoteBranch, r.Hash(), expected.Hash())
 			}
 		}
 		refSpec = "+" + refSpec

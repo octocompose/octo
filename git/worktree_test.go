@@ -85,3 +85,24 @@ func TestPushRefLeaseRejectsMovedBranch(t *testing.T) {
 	commitFile(t, freshDir, id, "v", "c5")
 	require.NoError(t, octogit.PushRef(ctx, freshDir, bareDir, "origin", "HEAD", "pub", true))
 }
+
+func TestPushRefLeaseRejectsUnseenBranch(t *testing.T) {
+	ctx := context.Background()
+	id := newTestIdentity(t)
+	srcDir := initTestRepo(t)
+	commitFile(t, srcDir, id, "x", "c1")
+	bareDir := initTestRepo(t)
+
+	work1 := cloneWork(t, srcDir)
+	theirs := commitFile(t, work1, id, "theirs", "c2")
+	require.NoError(t, octogit.PushRef(ctx, work1, bareDir, "origin", "HEAD", "pub", true))
+
+	// This clone never fetched pub, so it must not overwrite it.
+	work2 := cloneWork(t, srcDir)
+	commitFile(t, work2, id, "ours", "c2")
+	err := octogit.PushRef(ctx, work2, bareDir, "origin", "HEAD", "pub", true)
+	require.ErrorIs(t, err, octogit.ErrLeaseRejected)
+	got, err := octogit.ResolveRevision(ctx, bareDir, "refs/heads/pub")
+	require.NoError(t, err)
+	require.Equal(t, theirs, got)
+}
