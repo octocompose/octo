@@ -24,6 +24,76 @@ func upstreamRepo(t *testing.T, branch string) string {
 	return dir
 }
 
+func TestSyncFollowsRemoteDefaultBranch(t *testing.T) {
+	ctx := context.Background()
+	up := upstreamRepo(t, "v1")
+	cache := t.TempDir()
+
+	repoDir, branch, sha, err := octogit.Sync(ctx, cache, "h/o/r", up, "")
+	require.NoError(t, err)
+	require.Equal(t, "v1", branch)
+	require.NoError(t, octogit.Checkout(ctx, repoDir, sha))
+
+	// The checkout detached the cache HEAD; the remote still names the branch.
+	runGit(t, up, "commit", "-q", "--allow-empty", "-m", "two")
+	_, branch, sha, err = octogit.Sync(ctx, cache, "h/o/r", up, "")
+	require.NoError(t, err)
+	require.Equal(t, "v1", branch)
+	require.Equal(t, runGit(t, up, "rev-parse", "HEAD"), sha)
+	require.Equal(t, "v1", octogit.DefaultBranch(repoDir, "origin"))
+
+	// A changed default branch is followed, also from a single-branch cache.
+	single := t.TempDir()
+	_, _, _, err = octogit.Sync(ctx, single, "h/o/r", up, "v1") //nolint:dogsled // only the error matters
+	require.NoError(t, err)
+	runGit(t, up, "checkout", "-q", "-b", "v2")
+	runGit(t, up, "commit", "-q", "--allow-empty", "-m", "three")
+	for _, dir := range []string{cache, single} {
+		_, branch, sha, err = octogit.Sync(ctx, dir, "h/o/r", up, "")
+		require.NoError(t, err)
+		require.Equal(t, "v2", branch)
+		require.Equal(t, runGit(t, up, "rev-parse", "HEAD"), sha)
+	}
+}
+
+func TestSyncDropsDeletedBranches(t *testing.T) {
+	ctx := context.Background()
+	up := upstreamRepo(t, "main")
+	runGit(t, up, "branch", "gone")
+	cache := t.TempDir()
+
+	repoDir, _, _, err := octogit.SyncWithTags(ctx, cache, "h/o/r", up, "")
+	require.NoError(t, err)
+	_, _, _, err = octogit.Sync(ctx, cache, "h/o/r", up, "gone") //nolint:dogsled // only the error matters
+	require.NoError(t, err)
+
+	runGit(t, up, "branch", "-D", "gone")
+	runGit(t, up, "tag", "-a", "v1", "-m", "v1")
+	_, _, _, err = octogit.SyncWithTags(ctx, cache, "h/o/r", up, "") //nolint:dogsled // only the error matters
+	require.NoError(t, err)
+	require.False(t, octogit.RefExists(ctx, repoDir, "refs/remotes/origin/gone"))
+	require.True(t, octogit.RefExists(ctx, repoDir, "refs/tags/v1"))
+
+	_, _, _, err = octogit.Sync(ctx, cache, "h/o/r", up, "gone") //nolint:dogsled // only the error matters
+	require.ErrorContains(t, err, "gone")
+}
+
+func TestSyncAppliesInsteadOfOnFetch(t *testing.T) {
+	ctx := context.Background()
+	up := upstreamRepo(t, "main")
+	gitconfig := filepath.Join(t.TempDir(), "gitconfig")
+	require.NoError(t, os.WriteFile(gitconfig, []byte("[url \""+filepath.Dir(up)+"/\"]\n\tinsteadOf = https://nope.invalid/\n"), 0o600))
+	t.Setenv("GIT_CONFIG_GLOBAL", gitconfig)
+
+	cache := t.TempDir()
+	for range 2 {
+		_, _, sha, err := octogit.Sync(ctx, cache, "h/o/r", "https://nope.invalid/up", "main")
+		require.NoError(t, err)
+		require.Equal(t, runGit(t, up, "rev-parse", "HEAD"), sha)
+		runGit(t, up, "commit", "-q", "--allow-empty", "-m", "next")
+	}
+}
+
 func TestLockStaysInsideTheGitDir(t *testing.T) {
 	ctx := context.Background()
 	dir := upstreamRepo(t, "main")

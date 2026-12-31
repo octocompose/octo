@@ -42,34 +42,32 @@ func SyncWithTags(ctx context.Context, cacheDir string, repo string, cloneURL st
 
 func syncRepo(ctx context.Context, cacheDir string, repo string, cloneURL string, branch string, withTags bool) (string, string, string, error) {
 	repoDir := RepoCacheDir(cacheDir, repo)
-	gitDir := filepath.Join(repoDir, ".git")
 
 	err := os.MkdirAll(filepath.Dir(repoDir), 0o750)
 	if err != nil {
 		return "", "", "", fmt.Errorf("creating repo cache parent: %w", err)
 	}
 
-	release, err := lockRepo(ctx, repoDir, false)
+	// Beside the repo, because the git dir does not exist before the clone.
+	release, err := lockFile(ctx, repoDir+".lock", false)
 	if err != nil {
 		return "", "", "", err
 	}
 	defer func() { _ = release() }()
 
-	_, err = os.Stat(gitDir)
+	transportURL, err := applyInsteadOf("", cloneURL)
 	if err != nil {
-		transportURL, err := applyInsteadOf("", cloneURL)
-		if err != nil {
-			return "", "", "", err
-		}
+		return "", "", "", err
+	}
+	tags := plumbing.TagFollowing
+	if withTags {
+		tags = plumbing.AllTags
+	}
+
+	_, err = os.Stat(filepath.Join(repoDir, ".git"))
+	if err != nil {
 		// go-git has no partial-clone filters: plain full clone, no checkout.
-		cloneOpts := &git.CloneOptions{
-			URL:        transportURL,
-			NoCheckout: true,
-			Tags:       plumbing.TagFollowing,
-		}
-		if withTags {
-			cloneOpts.Tags = plumbing.AllTags
-		}
+		cloneOpts := &git.CloneOptions{URL: transportURL, NoCheckout: true, Tags: tags}
 		if branch != "" {
 			cloneOpts.ReferenceName = plumbing.NewBranchReferenceName(branch)
 			cloneOpts.SingleBranch = true
@@ -79,60 +77,94 @@ func syncRepo(ctx context.Context, cacheDir string, repo string, cloneURL string
 			return "", "", "", fmt.Errorf("cloning %s: %w", redactURL(cloneURL), err)
 		}
 	} else {
-		r, err := openRepo(repoDir)
+		err = fetchCache(ctx, repoDir, cloneURL, transportURL, tags)
 		if err != nil {
 			return "", "", "", err
-		}
-		cfg, err := r.Config()
-		if err != nil {
-			return "", "", "", err
-		}
-		if cfg.Remotes["origin"] == nil {
-			cfg.Remotes["origin"] = &config.RemoteConfig{Name: "origin"}
-		}
-		cfg.Remotes["origin"].URLs = []string{cloneURL}
-		err = r.SetConfig(cfg)
-		if err != nil {
-			return "", "", "", fmt.Errorf("updating origin URL: %w", err)
-		}
-
-		fetchOpts := &git.FetchOptions{RemoteName: "origin", Tags: plumbing.TagFollowing}
-		if withTags {
-			fetchOpts.Tags = plumbing.AllTags
-		}
-		if branch != "" {
-			fetchOpts.RefSpecs = []config.RefSpec{
-				config.RefSpec("+refs/heads/*:refs/remotes/origin/*"),
-				config.RefSpec("+refs/heads/" + branch + ":refs/remotes/origin/" + branch),
-			}
-		}
-		err = r.FetchContext(ctx, fetchOpts)
-		if err != nil && !errors.Is(err, git.NoErrAlreadyUpToDate) {
-			return "", "", "", fmt.Errorf("fetching %s: %w", redactURL(cloneURL), err)
 		}
 	}
 
 	if branch == "" {
-		branch = DefaultBranch(repoDir, "origin")
-	}
-
-	r, err := openRepo(repoDir)
-	if err != nil {
-		return "", "", "", err
-	}
-	revRef := plumbing.ReferenceName("refs/remotes/origin/" + branch)
-	sha, err := r.Reference(revRef, true)
-	if err != nil {
-		sha, err = r.Reference("FETCH_HEAD", true)
+		branch, err = followRemoteHead(ctx, repoDir, transportURL)
 		if err != nil {
-			sha, err = r.Head()
-			if err != nil {
-				return "", "", "", fmt.Errorf("resolving revision for %s: %w", repo, err)
-			}
+			return "", "", "", fmt.Errorf("resolving the default branch of %s: %w", redactURL(cloneURL), err)
 		}
 	}
 
-	return repoDir, branch, sha.Hash().String(), nil
+	sha, err := ResolveRevision(ctx, repoDir, "refs/remotes/origin/"+branch)
+	if err != nil {
+		return "", "", "", fmt.Errorf("branch %q of %s: %w", branch, redactURL(cloneURL), err)
+	}
+
+	return repoDir, branch, sha, nil
+}
+
+// fetchCache updates every branch of the cached clone at repoDir and drops
+// those the remote deleted.
+func fetchCache(ctx context.Context, repoDir string, cloneURL string, transportURL string, tags plumbing.TagMode) error {
+	release, err := lockRepo(ctx, repoDir, false)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = release() }()
+
+	r, err := openRepo(repoDir)
+	if err != nil {
+		return err
+	}
+	cfg, err := r.Config()
+	if err != nil {
+		return err
+	}
+	if cfg.Remotes["origin"] == nil {
+		cfg.Remotes["origin"] = &config.RemoteConfig{Name: "origin"}
+	}
+	cfg.Remotes["origin"].URLs = []string{cloneURL}
+	err = r.SetConfig(cfg)
+	if err != nil {
+		return fmt.Errorf("updating origin URL: %w", err)
+	}
+
+	err = r.FetchContext(ctx, &git.FetchOptions{
+		RemoteName: "origin",
+		RemoteURL:  transportURL,
+		Tags:       tags,
+		RefSpecs:   []config.RefSpec{"+refs/heads/*:refs/remotes/origin/*"},
+		Prune:      true,
+	})
+	if err != nil && !errors.Is(err, git.NoErrAlreadyUpToDate) {
+		return fmt.Errorf("fetching %s: %w", redactURL(cloneURL), err)
+	}
+
+	return nil
+}
+
+// followRemoteHead reads the remote's default branch and records it as
+// refs/remotes/origin/HEAD, where DefaultBranch looks.
+func followRemoteHead(ctx context.Context, repoDir string, transportURL string) (string, error) {
+	release, err := lockRepo(ctx, repoDir, false)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = release() }()
+
+	r, err := openRepo(repoDir)
+	if err != nil {
+		return "", err
+	}
+	refs, err := git.NewRemote(r.Storer, &config.RemoteConfig{Name: "origin", URLs: []string{transportURL}}).ListContext(ctx, &git.ListOptions{})
+	if err != nil {
+		return "", err
+	}
+	for _, ref := range refs {
+		if ref.Name() != plumbing.HEAD || !ref.Target().IsBranch() {
+			continue
+		}
+		branch := ref.Target().Short()
+
+		return branch, r.Storer.SetReference(plumbing.NewSymbolicReference("refs/remotes/origin/HEAD", plumbing.NewRemoteReferenceName("origin", branch)))
+	}
+
+	return "", fmt.Errorf("the remote names no default branch; pass one")
 }
 
 // redactURL strips userinfo credentials from a URL so errors never carry them.
