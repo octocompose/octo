@@ -2,10 +2,12 @@
 
 Shared Go libraries for OctoCompose:
 
-- `octogit/` - Git trust-chain library: SSH-signed commit verification against
-  an in-repo `signing/` key hierarchy, maintainer-signed store edits, monotonic
-  revocations, and top-down `delegations/` tree verification. Git-only (never
-  imports `age` or `octoage`).
+- `git/` (imported as `octogit`) - Git trust-chain library: SSH-signed commit
+  verification against an in-repo `signing/` key hierarchy, maintainer-signed
+  store edits, monotonic revocations, and top-down `delegations/` tree
+  verification. Git-only (never imports `age` or `octoage`).
+- `forge/` (imported as `octoforge`) - pull requests, repo info and tokens for
+  GitHub, GitLab, Gitea, Forgejo and Bitbucket.
 - `octoage/` - (planned) `age` recipient/identity resolution and per-hop
   re-encryption on `octogit`-verified trees.
 - `progress/` - live multi-task terminal progress (`TTY`, `Plain`, `JSON`,
@@ -17,11 +19,14 @@ Shared Go libraries for OctoCompose:
 
 ```text
 octo/
-  octogit/
-    git.go              # go-git plumbing: the only file importing go-git
+  git/
+    git.go, repo.go,    # go-git plumbing
+    diff.go, sync.go,
+    worktree.go, ...
     store.go            # signing/ and delegations/ layout: parse, hash, write
     verify.go           # single-repo verification (genesis or delta walk) + signature check
     tree.go             # delegations/, top-down chain from pinned root to leaf
+  forge/                # forge API clients behind one Target
   progress/             # terminal progress (TTY, Plain, JSON, Quiet)
   cmd/octo-git-verify/  # thin pre-receive / CI binary
 ```
@@ -32,7 +37,7 @@ octo/
 just build       # Install octo-git-verify
 just test        # Run tests with race detector + coverage
 just lint        # golangci-lint run ./...
-just boundary    # Verify go-git isolation and no-age boundary in octogit/
+just boundary    # Verify go-git isolation and no-age boundary in git/
 just pre-commit  # tidy + boundary + lint + test
 ```
 
