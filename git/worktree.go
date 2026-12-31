@@ -136,6 +136,11 @@ func CloneLocal(ctx context.Context, srcDir string, dstDir string) error {
 	if err != nil {
 		return err
 	}
+	// A linked worktree is no repository to fetch from; its git dir is.
+	srcURL, err := commonGitDir(srcDir)
+	if err != nil {
+		return err
+	}
 	dst, err := git.PlainInit(dstDir, false)
 	if err != nil {
 		return fmt.Errorf("initializing %s: %w", dstDir, err)
@@ -143,7 +148,7 @@ func CloneLocal(ctx context.Context, srcDir string, dstDir string) error {
 	allRefs := config.RefSpec("+refs/*:refs/*")
 	remote, err := dst.CreateRemote(&config.RemoteConfig{
 		Name:  "origin",
-		URLs:  []string{srcDir},
+		URLs:  []string{srcURL},
 		Fetch: []config.RefSpec{allRefs},
 	})
 	if err != nil {

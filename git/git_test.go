@@ -820,8 +820,8 @@ func TestRepoLockIsSharedForReadersAndExclusiveForWriters(t *testing.T) {
 	cfg := octogit.Config{Dir: dir}
 	maint := newTestIdentity(t)
 
-	// The same sibling lock octoctl's cache takes for one repo directory.
-	held := flock.New(dir + ".lock")
+	// The lock file every caller of this package takes for one repository.
+	held := flock.New(filepath.Join(dir, ".git", "octo.lock"))
 	ok, err := held.TryLock()
 	require.NoError(t, err)
 	require.True(t, ok)
@@ -846,7 +846,7 @@ func TestRepoLockIsSharedForReadersAndExclusiveForWriters(t *testing.T) {
 	require.NotErrorIs(t, err, context.DeadlineExceeded, "the lock is free again")
 
 	// Readers share: two of them run at once instead of queueing.
-	shared := flock.New(dir + ".lock")
+	shared := flock.New(filepath.Join(dir, ".git", "octo.lock"))
 	ok, err = shared.TryRLock()
 	require.NoError(t, err)
 	require.True(t, ok)
@@ -859,7 +859,7 @@ func TestRepoLockIsSharedForReadersAndExclusiveForWriters(t *testing.T) {
 		}()
 	}
 
-	require.FileExists(t, dir+".lock", "the lock file stays beside the repo")
+	require.NoFileExists(t, dir+".lock")
 }
 
 func appendRepoConfig(t *testing.T, dir string, text string) {
