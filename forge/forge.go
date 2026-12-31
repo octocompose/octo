@@ -303,7 +303,17 @@ func (t *Target) prWriteError(op string, number int, err error) error {
 
 // PathExistsOnBranch reports whether path exists at the given branch ref.
 func (t *Target) PathExistsOnBranch(ctx context.Context, branch string, path string) (bool, error) {
-	_, err := t.Forge.Files().Get(ctx, t.Owner, t.Repo, path, branch)
+	// Get answers "not found" for a directory on GitHub and GitLab, so a
+	// directory only shows up in its listing.
+	entries, err := t.Forge.Files().List(ctx, t.Owner, t.Repo, path, branch)
+	if err == nil && len(entries) > 0 {
+		return true, nil
+	}
+	if err != nil && !errors.Is(err, forges.ErrNotFound) {
+		return false, err
+	}
+
+	_, err = t.Forge.Files().Get(ctx, t.Owner, t.Repo, path, branch)
 	if errors.Is(err, forges.ErrNotFound) {
 		return false, nil
 	}

@@ -315,3 +315,23 @@ func TestResolveTokenNoSources(t *testing.T) {
 	require.Empty(t, src)
 	require.True(t, errors.Is(forge.ErrNoAuth, forge.ErrNoAuth))
 }
+
+func TestPathExistsOnBranchFindsDirectory(t *testing.T) {
+	target, _ := newGitHubTarget(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v3/repos/octo/charts/contents/apps/a/v1.0.0/r1":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"type": "file", "name": "chart.cue", "path": "apps/a/v1.0.0/r1/chart.cue"}})
+		case "/api/v3/repos/octo/charts/contents/README.md":
+			_ = json.NewEncoder(w).Encode(map[string]any{"type": "file", "name": "README.md", "path": "README.md"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{"message": "Not Found"})
+		}
+	}))
+
+	for path, want := range map[string]bool{"apps/a/v1.0.0/r1": true, "README.md": true, "apps/a/v2.0.0/r1": false} {
+		got, err := target.PathExistsOnBranch(context.Background(), "main", path)
+		require.NoError(t, err, path)
+		require.Equal(t, want, got, path)
+	}
+}
