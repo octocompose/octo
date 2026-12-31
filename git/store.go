@@ -206,10 +206,12 @@ func parseSigningFiles(files map[string][]byte) (Keys, error) {
 	}
 
 	slices.SortFunc(keys, func(a, b Key) int {
-		if c := cmp.Compare(a.Role, b.Role); c != 0 {
+		c := cmp.Compare(a.Role, b.Role)
+		if c != 0 {
 			return c
 		}
-		if c := cmp.Compare(a.UUID, b.UUID); c != 0 {
+		c = cmp.Compare(a.UUID, b.UUID)
+		if c != 0 {
 			return c
 		}
 

@@ -100,7 +100,8 @@ func MergeTrees(ctx context.Context, dir string, base string, other string) (str
 
 	// Deletions on the other side.
 	for p, a := range ancestorEntries {
-		if _, ok := otherEntries[p]; ok {
+		_, ok := otherEntries[p]
+		if ok {
 			continue
 		}
 		b, inBase := baseEntries[p]

@@ -384,7 +384,8 @@ func revListAll(repo *git.Repository, opts RevListOptions) ([]string, error) {
 	byHash := map[plumbing.Hash]*object.Commit{}
 	var order []plumbing.Hash
 	err = iter.ForEach(func(c *object.Commit) error {
-		if _, ok := byHash[c.Hash]; !ok {
+		_, ok := byHash[c.Hash]
+		if !ok {
 			byHash[c.Hash] = c
 			order = append(order, c.Hash)
 		}
@@ -401,7 +402,8 @@ func revListAll(repo *git.Repository, opts RevListOptions) ([]string, error) {
 		c := byHash[h]
 		parents := 0
 		_ = c.Parents().ForEach(func(p *object.Commit) error {
-			if _, ok := byHash[p.Hash]; ok {
+			_, ok := byHash[p.Hash]
+			if ok {
 				children[p.Hash] = append(children[p.Hash], h)
 				parents++
 			}

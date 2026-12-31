@@ -129,7 +129,8 @@ func CloneLocal(ctx context.Context, srcDir string, dstDir string) error {
 		return fmt.Errorf("cloning %s: %w", srcDir, err)
 	}
 	// Point the clone's HEAD at the source's HEAD.
-	if srcHead, headErr := src.Head(); headErr == nil {
+	srcHead, headErr := src.Head()
+	if headErr == nil {
 		_ = dst.Storer.SetReference(plumbing.NewHashReference(plumbing.HEAD, srcHead.Hash()))
 	}
 
@@ -145,7 +146,8 @@ func CloneLocal(ctx context.Context, srcDir string, dstDir string) error {
 	dstCfg.GPG = srcCfg.GPG
 	dstCfg.Author = srcCfg.Author
 	dstCfg.Committer = srcCfg.Committer
-	if err := dst.SetConfig(dstCfg); err != nil {
+	err = dst.SetConfig(dstCfg)
+	if err != nil {
 		return fmt.Errorf("copying git identity config: %w", err)
 	}
 	return nil

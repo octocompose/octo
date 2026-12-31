@@ -28,7 +28,8 @@ func readConfigFile(path string) (*config.Config, error) {
 		return nil, fmt.Errorf("reading config %s: %w", path, err)
 	}
 	cfg := config.NewConfig()
-	if err := cfg.Unmarshal(data); err != nil {
+	err = cfg.Unmarshal(data)
+	if err != nil {
 		return nil, fmt.Errorf("parsing config %s: %w", path, err)
 	}
 	return cfg, nil
@@ -59,7 +60,8 @@ func loadConfigFiles(paths []string) (*config.Config, error) {
 // reads both and merges them; they are not alternatives. GIT_CONFIG_GLOBAL
 // replaces both, and set to "" it disables global config entirely.
 func globalConfigPaths() ([]string, error) {
-	if path, ok := os.LookupEnv("GIT_CONFIG_GLOBAL"); ok {
+	path, ok := os.LookupEnv("GIT_CONFIG_GLOBAL")
+	if ok {
 		if path == "" {
 			return nil, nil
 		}
@@ -87,21 +89,24 @@ func globalConfigPaths() ([]string, error) {
 // disables it; GIT_CONFIG_SYSTEM replaces the default path, and set to ""
 // disables it too.
 func systemConfigPaths() []string {
-	if v := os.Getenv("GIT_CONFIG_NOSYSTEM"); v != "" {
+	v := os.Getenv("GIT_CONFIG_NOSYSTEM")
+	if v != "" {
 		switch strings.ToLower(v) {
 		case "0", "false", "no", "off":
 		default:
 			return nil
 		}
 	}
-	if path, ok := os.LookupEnv("GIT_CONFIG_SYSTEM"); ok {
+	path, ok := os.LookupEnv("GIT_CONFIG_SYSTEM")
+	if ok {
 		if path == "" {
 			return nil
 		}
 		return []string{path}
 	}
 	if runtime.GOOS == "windows" {
-		if pf := os.Getenv("PROGRAMFILES"); pf != "" {
+		pf := os.Getenv("PROGRAMFILES")
+		if pf != "" {
 			return []string{filepath.Join(pf, "Git", "etc", "gitconfig")}
 		}
 		return nil
@@ -173,7 +178,8 @@ func applyInsteadOf(dir string, rawURL string) (string, error) {
 			rules = append(rules, cfg.URLs...)
 		}
 	}
-	if repo, err := openRepo(dir); err == nil {
+	repo, err := openRepo(dir)
+	if err == nil {
 		cfg, err := scopedConfig(repo)
 		if err != nil {
 			return "", err
@@ -305,11 +311,13 @@ func DefaultBranch(dir string, remote string) string {
 	ref, err := repo.Reference(plumbing.ReferenceName("refs/remotes/"+remote+"/HEAD"), false)
 	if err == nil && ref.Type() == plumbing.SymbolicReference {
 		target := string(ref.Target())
-		if b, ok := strings.CutPrefix(target, "refs/remotes/"+remote+"/"); ok && b != "" {
+		b, ok := strings.CutPrefix(target, "refs/remotes/"+remote+"/")
+		if ok && b != "" {
 			return b
 		}
 	}
-	if head, err := repo.Head(); err == nil && head.Name().IsBranch() {
+	head, err := repo.Head()
+	if err == nil && head.Name().IsBranch() {
 		return head.Name().Short()
 	}
 	return "main"

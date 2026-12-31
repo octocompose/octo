@@ -33,10 +33,11 @@ func openRepo(dir string) (*git.Repository, error) {
 	if dir == "" {
 		return nil, fmt.Errorf("repository directory is required")
 	}
-	if repo, err := git.PlainOpen(dir); err == nil {
+	repo, err := git.PlainOpen(dir)
+	if err == nil {
 		return repo, nil
 	}
-	repo, err := git.PlainOpenWithOptions(dir, &git.PlainOpenOptions{DetectDotGit: true})
+	repo, err = git.PlainOpenWithOptions(dir, &git.PlainOpenOptions{DetectDotGit: true})
 	if err != nil {
 		return nil, fmt.Errorf("opening repository %s: %w", dir, err)
 	}
