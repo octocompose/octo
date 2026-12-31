@@ -38,6 +38,31 @@ func ResetHardTo(ctx context.Context, dir string, rev string) error {
 	return w.Reset(&git.ResetOptions{Mode: git.HardReset})
 }
 
+// ResetKeepWorktree moves the current branch and the index to rev and leaves
+// every file in the worktree as it is (git reset --mixed rev).
+func ResetKeepWorktree(ctx context.Context, dir string, rev string) error {
+	release, err := lockRepo(ctx, dir, false)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = release() }()
+
+	repo, err := openRepo(dir)
+	if err != nil {
+		return err
+	}
+	c, err := resolveCommit(repo, rev)
+	if err != nil {
+		return err
+	}
+	w, err := repo.Worktree()
+	if err != nil {
+		return err
+	}
+
+	return w.Reset(&git.ResetOptions{Mode: git.MixedReset, Commit: c.Hash})
+}
+
 // StageTreeAsIndex resets the index to rev's tree while leaving HEAD and the
 // worktree alone (the staging half of git merge --squash / --no-ff --no-commit).
 func StageTreeAsIndex(ctx context.Context, dir string, rev string) error {

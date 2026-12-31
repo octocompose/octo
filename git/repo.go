@@ -5,14 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 
 	git "github.com/go-git/go-git/v6"
 	"github.com/go-git/go-git/v6/config"
 	"github.com/go-git/go-git/v6/plumbing"
+	"github.com/go-git/go-git/v6/plumbing/format/index"
 	"github.com/go-git/go-git/v6/plumbing/object"
 )
 
@@ -680,6 +683,106 @@ func StageAll(ctx context.Context, dir string) error {
 	}
 
 	return nil
+}
+
+// CommitPathsSigned creates an SSH-signed commit on HEAD holding only the
+// current state of paths (files or directories, relative to dir), leaving
+// other staged and unstaged edits as they are. It returns "" when paths do not
+// differ from HEAD. A path missing from both HEAD and the worktree is skipped.
+// Only the repository's .gitignore applies: the user's own excludes must not
+// drop a file the caller asked for.
+func CommitPathsSigned(ctx context.Context, dir string, msg string, paths ...string) (string, error) {
+	release, err := lockRepo(ctx, dir, false)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = release() }()
+
+	repo, err := openRepo(dir)
+	if err != nil {
+		return "", err
+	}
+	wt, err := repo.Worktree()
+	if err != nil {
+		return "", fmt.Errorf("opening worktree %s: %w", dir, err)
+	}
+
+	before, err := repo.Storer.Index()
+	if err != nil {
+		return "", fmt.Errorf("reading index: %w", err)
+	}
+	err = wt.Reset(&git.ResetOptions{Mode: git.MixedReset})
+	if err != nil {
+		return "", fmt.Errorf("resetting index: %w", err)
+	}
+
+	sha, err := commitPaths(repo, wt, dir, msg, paths)
+	if err != nil {
+		return "", errors.Join(err, repo.Storer.SetIndex(before))
+	}
+
+	// Put back what was staged outside paths.
+	after, err := repo.Storer.Index()
+	if err != nil {
+		return "", fmt.Errorf("reading index: %w", err)
+	}
+	committed := func(e *index.Entry) bool {
+		return slices.ContainsFunc(paths, func(p string) bool {
+			return e.Name == p || strings.HasPrefix(e.Name, p+"/")
+		})
+	}
+	restored := slices.DeleteFunc(slices.Clone(before.Entries), committed)
+	for _, e := range after.Entries {
+		if committed(e) {
+			restored = append(restored, e)
+		}
+	}
+	slices.SortFunc(restored, func(a, b *index.Entry) int { return strings.Compare(a.Name, b.Name) })
+	after.Entries = restored
+	err = repo.Storer.SetIndex(after)
+	if err != nil {
+		return "", fmt.Errorf("restoring index: %w", err)
+	}
+
+	return sha, nil
+}
+
+// commitPaths stages paths on an index equal to HEAD and commits them.
+func commitPaths(repo *git.Repository, wt *git.Worktree, dir string, msg string, paths []string) (string, error) {
+	for _, p := range paths {
+		_, err := wt.Filesystem().Lstat(p)
+		if errors.Is(err, os.ErrNotExist) {
+			idx, idxErr := repo.Storer.Index()
+			if idxErr != nil {
+				return "", idxErr
+			}
+			tracked := slices.ContainsFunc(idx.Entries, func(e *index.Entry) bool {
+				return e.Name == p || strings.HasPrefix(e.Name, p+"/")
+			})
+			if !tracked {
+				continue
+			}
+			_, err = wt.Remove(p)
+			if err != nil {
+				return "", fmt.Errorf("staging removal of %s: %w", p, err)
+			}
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		_, err = wt.Add(p)
+		if err != nil {
+			return "", fmt.Errorf("staging %s: %w", p, err)
+		}
+	}
+
+	sha, err := commitIndexSigned(repo, wt, dir, msg)
+	if errors.Is(err, git.ErrEmptyCommit) {
+		return "", nil
+	}
+
+	return sha, err
 }
 
 // CloneOptions carries what Clone reads.

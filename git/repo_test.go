@@ -170,3 +170,55 @@ func TestStageAllHonorsUserExcludes(t *testing.T) {
 	require.NoError(t, os.Rename(excludes, filepath.Join(base, "git", "ignore")))
 	require.Equal(t, want, stagedIn(t))
 }
+
+func TestCommitPathsSignedLeavesOtherEditsAlone(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(t.TempDir(), "gitconfig"))
+	dir := t.TempDir()
+	require.NoError(t, octogit.Init(dir))
+	key, _ := newTestKeyPair(t)
+	setRepoUserConfig(t, dir, key)
+	for _, name := range []string{"pins/a", "pins/gone", "staged", "edited"} {
+		writeFile(t, dir, name, "one\n")
+	}
+	require.NoError(t, octogit.StageAll(ctx, dir))
+	first, err := octogit.CommitSigned(ctx, dir, "init")
+	require.NoError(t, err)
+
+	sha, err := octogit.CommitPathsSigned(ctx, dir, "nothing", "pins", "never-existed")
+	require.NoError(t, err)
+	require.Empty(t, sha)
+
+	writeFile(t, dir, "pins/a", "two\n")
+	writeFile(t, dir, "pins/new", "two\n")
+	require.NoError(t, os.Remove(filepath.Join(dir, "pins", "gone")))
+	writeFile(t, dir, "staged", "two\n")
+	require.NoError(t, octogit.Stage(ctx, dir, "staged"))
+	writeFile(t, dir, "edited", "two\n")
+	writeFile(t, dir, "untracked", "x\n")
+	statusWant := "M  staged\n M edited\n?? untracked"
+
+	sha, err = octogit.CommitPathsSigned(ctx, dir, "pins", "pins", "never-existed")
+	require.NoError(t, err)
+	require.Equal(t, sha, runGit(t, dir, "rev-parse", "main"))
+	require.Equal(t, "M\tpins/a\nD\tpins/gone\nA\tpins/new", runGit(t, dir, "diff-tree", "--no-commit-id", "--name-status", "-r", sha))
+	require.ElementsMatch(t, strings.Split(statusWant, "\n"), strings.Split(runGitRaw(t, dir, "status", "--porcelain"), "\n"))
+
+	// Undoing it keeps every file and stays on the branch.
+	require.NoError(t, octogit.ResetKeepWorktree(ctx, dir, first))
+	require.Equal(t, first, runGit(t, dir, "rev-parse", "main"))
+	require.Equal(t, "main", runGit(t, dir, "symbolic-ref", "--short", "HEAD"))
+	for _, name := range []string{"pins/a", "pins/new", "staged", "edited"} {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		require.NoError(t, err)
+		require.Equal(t, "two\n", string(data), name)
+	}
+}
+
+func runGitRaw(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	out, err := exec.CommandContext(context.Background(), "git", append([]string{"-C", dir}, args...)...).Output()
+	require.NoError(t, err)
+	return strings.TrimRight(string(out), "\n")
+}

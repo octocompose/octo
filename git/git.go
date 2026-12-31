@@ -323,13 +323,19 @@ func CommitSigned(ctx context.Context, dir string, msg string, parents ...string
 	if err != nil {
 		return "", err
 	}
-	err = forceSSHFormat(repo)
-	if err != nil {
-		return "", err
-	}
 	wt, err := repo.Worktree()
 	if err != nil {
 		return "", fmt.Errorf("opening worktree %s: %w", dir, err)
+	}
+
+	return commitIndexSigned(repo, wt, dir, msg, parents...)
+}
+
+// commitIndexSigned is CommitSigned without the lock; the caller must hold it.
+func commitIndexSigned(repo *git.Repository, wt *git.Worktree, dir string, msg string, parents ...string) (string, error) {
+	err := forceSSHFormat(repo)
+	if err != nil {
+		return "", err
 	}
 	signer, err := commitSigner(dir)
 	if err != nil {
