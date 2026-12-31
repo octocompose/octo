@@ -10,6 +10,7 @@ import (
 	"time"
 
 	git "github.com/go-git/go-git/v6"
+	"github.com/go-git/go-git/v6/config"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/ssh"
 
@@ -76,7 +77,45 @@ func TestVerifyHookCLI(t *testing.T) {
 	stdin = strings.NewReader(c1 + " " + cSkew + " refs/heads/main\n")
 	require.ErrorIs(t, run(ctx, []string{"--dir", dir, "--skew", "5m"}, stdin, &out, &errBuf), octogit.ErrTimestampSkew)
 
+	// A new ref must share the default branch's history: a branch off it
+	// passes, an unrelated self-signed history does not.
+	stdin = strings.NewReader(octogit.ZeroSHA + " " + c1 + " refs/heads/feature\n")
+	require.NoError(t, run(ctx, []string{"--dir", dir}, stdin, &out, &errBuf))
+
+	repo, err := git.PlainOpen(dir)
+	require.NoError(t, err)
+	foreign := foreignRoot(t, repo)
+	stdin = strings.NewReader(octogit.ZeroSHA + " " + foreign + " refs/heads/evil\n")
+	require.ErrorContains(t, run(ctx, []string{"--dir", dir}, stdin, &out, &errBuf), "unrelated to")
+
 	// Missing oldRev fails cleanly.
 	stdin = strings.NewReader("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef " + c1 + " refs/heads/main\n")
 	require.Error(t, run(ctx, []string{"--dir", dir}, stdin, &out, &errBuf))
+}
+
+// foreignRoot adds a self-signed genesis commit by an unknown key to repo and
+// leaves the current branch where it was.
+func foreignRoot(t *testing.T, repo *git.Repository) string {
+	t.Helper()
+
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	signer, err := ssh.NewSignerFromKey(priv)
+	require.NoError(t, err)
+
+	other := t.TempDir()
+	_, err = git.PlainInit(other, false)
+	require.NoError(t, err)
+	cfg := octogit.Config{Dir: other}
+	require.NoError(t, octogit.AddKey(cfg, octogit.Key{
+		Role: "maintainer", UUID: "mallory", Version: 1,
+		Pub: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey()))),
+	}))
+	sha, err := octogit.CommitSignedWith(t.Context(), cfg, signer, octogit.Author{Name: "M", Email: "m@b.c", When: time.Now()}, "init")
+	require.NoError(t, err)
+	require.NoError(t, git.NewRemote(repo.Storer, &config.RemoteConfig{Name: "other", URLs: []string{other}}).FetchContext(t.Context(), &git.FetchOptions{
+		RefSpecs: []config.RefSpec{"+refs/heads/*:refs/foreign/*"},
+	}))
+
+	return sha
 }

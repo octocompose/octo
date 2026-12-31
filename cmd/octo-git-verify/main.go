@@ -81,9 +81,14 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer, 
 				return fmt.Errorf("ref %s: loading pin at %s: %w", ref, oldRev, err)
 			}
 			cfg.Pin = pin
+		} else {
+			err = octogit.CheckSharedRoot(ctx, *dir, newRev)
+			if err != nil {
+				return fmt.Errorf("ref %s: %w", ref, err)
+			}
 		}
 
-		_, err := octogit.Verify(ctx, cfg, oldRev, newRev)
+		_, err = octogit.Verify(ctx, cfg, oldRev, newRev)
 		if err != nil {
 			return fmt.Errorf("ref %s: %w", ref, err)
 		}

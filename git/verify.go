@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	git "github.com/go-git/go-git/v6"
+	"github.com/go-git/go-git/v6/plumbing"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -672,4 +674,30 @@ func decodeArmoredSSHSig(armored string) ([]byte, error) {
 	}
 
 	return decoded, nil
+}
+
+// CheckSharedRoot refuses a new ref whose genesis commit is not the default
+// branch's (HEAD): a new ref carries no pin, so an unrelated history would vouch for
+// itself. Before the default branch exists there is nothing to anchor to.
+func CheckSharedRoot(ctx context.Context, dir string, newRev string) error {
+	_, err := ResolveRevision(ctx, dir, "HEAD")
+	if errors.Is(err, plumbing.ErrReferenceNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	roots := make([]string, 0, 2)
+	for _, rev := range []string{"HEAD", newRev} {
+		commits, err := RevList(ctx, dir, RevListOptions{From: rev, FirstParent: true})
+		if err != nil {
+			return err
+		}
+		roots = append(roots, commits[len(commits)-1])
+	}
+	if roots[0] != roots[1] {
+		return fmt.Errorf("%s is unrelated to the default branch (genesis %s, expected %s)", newRev, roots[1], roots[0])
+	}
+
+	return nil
 }
