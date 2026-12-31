@@ -127,6 +127,11 @@ func DiffPathsVsBase(ctx context.Context, dir string, base string, under ...stri
 		return nil, err
 	}
 
+	err = loadUserExcludes(repo, w)
+	if err != nil {
+		return nil, err
+	}
+
 	set := map[string]struct{}{}
 
 	baseC, err := resolveCommit(repo, base)

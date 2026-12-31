@@ -669,7 +669,12 @@ func StageAll(ctx context.Context, dir string) error {
 		return fmt.Errorf("opening worktree %s: %w", dir, err)
 	}
 
-	err = wt.AddWithOptions(&git.AddOptions{All: true})
+	err = loadUserExcludes(repo, wt)
+	if err != nil {
+		return err
+	}
+	// Not AddOptions.All: that applies the excludes to tracked files too.
+	_, err = wt.Add(".")
 	if err != nil {
 		return fmt.Errorf("staging working tree: %w", err)
 	}

@@ -3,14 +3,18 @@ package git
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	git "github.com/go-git/go-git/v6"
 	"github.com/go-git/go-git/v6/config"
 	"github.com/go-git/go-git/v6/plumbing"
+	"github.com/go-git/go-git/v6/plumbing/format/gitignore"
+	"github.com/go-git/go-git/v6/storage/filesystem"
 	_ "github.com/go-git/go-git/v6/x/plugin" // registers go-git's default ConfigLoader for go-git internals
 	"golang.org/x/crypto/ssh"
 )
@@ -263,6 +267,85 @@ func ConfigValue(dir string, key string) (string, error) {
 		}
 	}
 	return "", nil
+}
+
+// loadUserExcludes adds the ignore rules go-git leaves out, core.excludesFile
+// and .git/info/exclude, to w. The root .gitignore is repeated after them
+// because w.Excludes outranks it and git ranks it higher.
+func loadUserExcludes(repo *git.Repository, w *git.Worktree) error {
+	local, err := repo.Config()
+	if err != nil {
+		return fmt.Errorf("reading local config: %w", err)
+	}
+	globalPaths, err := globalConfigPaths()
+	if err != nil {
+		return err
+	}
+	// config.Merge drops Raw, the only place this key lives, so the files are
+	// read one by one, highest priority last.
+	excludesFile := ""
+	for _, p := range slices.Concat(systemConfigPaths(), globalPaths) {
+		cfg, err := readConfigFile(p)
+		if err != nil {
+			return err
+		}
+		if cfg != nil && cfg.Raw.Section("core").HasOption("excludesFile") {
+			excludesFile = cfg.Raw.Section("core").Option("excludesFile")
+		}
+	}
+	if local.Raw != nil && local.Raw.Section("core").HasOption("excludesFile") {
+		excludesFile = local.Raw.Section("core").Option("excludesFile")
+	}
+	home, _ := os.UserHomeDir()
+	if excludesFile == "" {
+		xdg := os.Getenv("XDG_CONFIG_HOME")
+		if xdg == "" {
+			xdg = filepath.Join(home, ".config")
+		}
+		excludesFile = filepath.Join(xdg, "git", "ignore")
+	}
+	rel, ok := strings.CutPrefix(excludesFile, "~/")
+	if ok {
+		excludesFile = filepath.Join(home, rel)
+	}
+	userRules, err := os.ReadFile(excludesFile) //nolint:gosec // path comes from the user's own git config
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("reading core.excludesFile: %w", err)
+	}
+
+	var repoRules []byte
+	storage, ok := repo.Storer.(*filesystem.Storage)
+	if ok {
+		f, openErr := storage.Filesystem().Open("info/exclude")
+		if openErr != nil && !errors.Is(openErr, os.ErrNotExist) {
+			return fmt.Errorf("reading info/exclude: %w", openErr)
+		}
+		if openErr == nil {
+			repoRules, err = io.ReadAll(f)
+			_ = f.Close()
+			if err != nil {
+				return fmt.Errorf("reading info/exclude: %w", err)
+			}
+		}
+	}
+
+	var patterns []gitignore.Pattern
+	for _, data := range [][]byte{userRules, repoRules} {
+		for line := range strings.Lines(string(data)) {
+			line = strings.TrimRight(line, "\r\n")
+			if strings.TrimSpace(line) == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			patterns = append(patterns, gitignore.ParsePattern(line, nil))
+		}
+	}
+	root, err := gitignore.DirPatterns(w.Filesystem(), nil)
+	if err != nil {
+		return fmt.Errorf("reading .gitignore: %w", err)
+	}
+	w.Excludes = slices.Concat(patterns, root)
+
+	return nil
 }
 
 // ShowToplevel returns the absolute git root of the repository containing dir.

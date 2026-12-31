@@ -131,3 +131,42 @@ func TestCurrentBranchDetached(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "detached")
 }
+
+func TestStageAllHonorsUserExcludes(t *testing.T) {
+	base := t.TempDir()
+	excludes := filepath.Join(base, "ignore")
+	require.NoError(t, os.WriteFile(excludes, []byte("*.age\nglobal.txt\ntracked.txt\n"), 0o600))
+	gitconfig := filepath.Join(base, "gitconfig")
+	t.Setenv("GIT_CONFIG_GLOBAL", gitconfig)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+	stagedIn := func(t *testing.T) []string {
+		t.Helper()
+		dir := initTestRepo(t)
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, ".git", "info"), 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ".git", "info", "exclude"), []byte("local.txt\n"), 0o600))
+		writeFile(t, dir, "tracked.txt", "one\n")
+		runGit(t, dir, "add", "-f", "tracked.txt")
+		runGit(t, dir, "-c", "user.name=a", "-c", "user.email=a@example.com", "commit", "-q", "-m", "init")
+		writeFile(t, dir, "tracked.txt", "two\n")
+		writeFile(t, dir, "global.txt", "x")
+		writeFile(t, dir, "local.txt", "x")
+		// The repo's own rules outrank the user's.
+		writeFile(t, dir, ".gitignore", "!secrets/*.age\n")
+		writeFile(t, dir, "secrets/db.age", "x")
+		writeFile(t, dir, "other.age", "x")
+		require.NoError(t, octogit.StageAll(context.Background(), dir))
+		return strings.Fields(runGit(t, dir, "diff", "--cached", "--name-only"))
+	}
+	want := []string{".gitignore", "secrets/db.age", "tracked.txt"}
+
+	require.NoError(t, os.WriteFile(gitconfig, []byte("[core]\n\texcludesFile = "+excludes+"\n"), 0o600))
+	require.Equal(t, want, stagedIn(t))
+
+	// Unset core.excludesFile falls back to $XDG_CONFIG_HOME/git/ignore.
+	require.NoError(t, os.WriteFile(gitconfig, nil, 0o600))
+	t.Setenv("XDG_CONFIG_HOME", base)
+	require.NoError(t, os.MkdirAll(filepath.Join(base, "git"), 0o750))
+	require.NoError(t, os.Rename(excludes, filepath.Join(base, "git", "ignore")))
+	require.Equal(t, want, stagedIn(t))
+}
