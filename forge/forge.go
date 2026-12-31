@@ -21,7 +21,7 @@ var (
 	// ErrNoForge reports a remote URL that does not map to a detectable forge.
 	ErrNoForge = errors.New("no forge detected for remote")
 	// ErrNoAuth reports a detectable forge with no token resolved.
-	ErrNoAuth = errors.New("no forge token available (tried gh auth token, GITHUB_TOKEN, OCTOCOMPOSE_FORGE_TOKEN, provider tokens)")
+	ErrNoAuth = errors.New("no forge token available (tried gh auth token, GITHUB_TOKEN, OCTOCOMPOSE_FORGE_TOKEN, provider tokens; a self-hosted forge also needs OCTOCOMPOSE_FORGE_API)")
 	// ErrUnknownForge reports an OCTOCOMPOSE_FORGE_TYPE value with no backend.
 	ErrUnknownForge = errors.New("unknown forge type")
 )
@@ -135,10 +135,15 @@ func newBackend(forgeType string, base string, token string) (forges.Forge, erro
 }
 
 // ResolveToken resolves the API token for a host and reports its source: gh CLI first, GITHUB_TOKEN second (GitHub hosts), then OCTOCOMPOSE_FORGE_TOKEN, then provider-specific env tokens.
+// Environment tokens name no host, so they resolve only for well-known forges or with OCTOCOMPOSE_FORGE_API set.
 func ResolveToken(ctx context.Context, host string, forgeType string) (string, string) {
 	tok := ghAuthToken(ctx, host)
 	if tok != "" {
 		return tok, "gh auth token"
+	}
+	known, _ := knownForge(host)
+	if known == "" && strings.TrimSpace(os.Getenv("OCTOCOMPOSE_FORGE_API")) == "" {
+		return "", ""
 	}
 	if forgeType == "github" {
 		tok := strings.TrimSpace(os.Getenv("GITHUB_TOKEN"))

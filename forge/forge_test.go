@@ -295,6 +295,7 @@ func TestResolveTokenPrecedence(t *testing.T) {
 	require.Equal(t, "env-github-token", tok)
 	require.Equal(t, "GITHUB_TOKEN", src)
 	// OCTOCOMPOSE_FORGE_TOKEN before provider-specific tokens.
+	t.Setenv("OCTOCOMPOSE_FORGE_API", "https://gitlab.example.com")
 	tok, src = forge.ResolveToken(context.Background(), "gitlab.example.com", "gitlab")
 	require.Equal(t, "forge-token", tok)
 	require.Equal(t, "OCTOCOMPOSE_FORGE_TOKEN", src)
@@ -334,4 +335,25 @@ func TestPathExistsOnBranchFindsDirectory(t *testing.T) {
 		require.NoError(t, err, path)
 		require.Equal(t, want, got, path)
 	}
+}
+
+func TestEnvTokensOnlyReachKnownOrConfiguredHosts(t *testing.T) {
+	// No gh on PATH: only environment tokens are in play.
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("OCTOCOMPOSE_FORGE_API", "")
+	for _, name := range []string{"GITHUB_TOKEN", "GH_TOKEN", "OCTOCOMPOSE_FORGE_TOKEN", "GITLAB_TOKEN", "GITEA_TOKEN", "FORGEJO_TOKEN", "BITBUCKET_TOKEN"} {
+		t.Setenv(name, "secret")
+	}
+
+	for _, forgeType := range []string{"github", "gitlab", "gitea", "forgejo", "bitbucket"} {
+		token, _ := forge.ResolveToken(context.Background(), "evil.example", forgeType)
+		require.Empty(t, token, forgeType)
+	}
+	token, source := forge.ResolveToken(context.Background(), "github.com", "github")
+	require.Equal(t, "secret", token)
+	require.Equal(t, "GITHUB_TOKEN", source)
+
+	t.Setenv("OCTOCOMPOSE_FORGE_API", "https://git.example")
+	token, _ = forge.ResolveToken(context.Background(), "git.example", "github")
+	require.Equal(t, "secret", token)
 }
