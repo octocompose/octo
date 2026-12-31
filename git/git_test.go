@@ -1043,3 +1043,108 @@ func TestCommitSignedFallbackFailureJoinsLoadError(t *testing.T) {
 	require.Contains(t, err.Error(), "loading private key")
 	require.Contains(t, err.Error(), "ssh-keygen")
 }
+
+func TestVerifyRejectsCommitsSignedAfterRevocationCutoff(t *testing.T) {
+	ctx := context.Background()
+	dir := initTestRepo(t)
+	maint, signer := newTestIdentity(t), newTestIdentity(t)
+	t0 := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	cfg := octogit.Config{Dir: dir}
+
+	require.NoError(t, octogit.AddKey(cfg, octogit.Key{Role: "maintainer", UUID: "alice", Version: 1, Pub: maint.pubLine}))
+	require.NoError(t, octogit.AddKey(cfg, octogit.Key{Role: "signer", UUID: "node-1", Version: 1, Pub: signer.pubLine}))
+	_, err := octogit.CommitSignedWith(ctx, cfg, maint.signer, authorAt(t0), "init")
+	require.NoError(t, err)
+
+	writeFile(t, dir, "settings/a", "at the cutoff\n")
+	atCutoff, err := octogit.CommitSignedWith(ctx, cfg, signer.signer, authorAt(t0.Add(time.Hour)), "at cutoff")
+	require.NoError(t, err)
+	writeFile(t, dir, "settings/a", "after the cutoff\n")
+	late, err := octogit.CommitSignedWith(ctx, cfg, signer.signer, authorAt(t0.Add(2*time.Hour)), "after cutoff")
+	require.NoError(t, err)
+
+	pin, err := octogit.LoadPinHash(ctx, cfg, late)
+	require.NoError(t, err)
+	pinned := cfg
+	pinned.Pin = pin
+
+	ref := octogit.KeyRef{Role: "signer", UUID: "node-1", Version: 1}
+	require.NoError(t, octogit.RevokeKey(cfg, ref, t0.Add(time.Hour), "stolen"))
+	revoked, err := octogit.CommitSignedWith(ctx, cfg, maint.signer, authorAt(t0.Add(3*time.Hour)), "revoke")
+	require.NoError(t, err)
+
+	_, err = octogit.Verify(ctx, cfg, "", revoked)
+	require.ErrorIs(t, err, octogit.ErrRevokedSigner)
+	require.ErrorContains(t, err, late)
+
+	// The offending commit sits below the pin, outside the walked range.
+	_, err = octogit.Verify(ctx, pinned, late, revoked)
+	require.ErrorIs(t, err, octogit.ErrRevokedSigner)
+
+	// Without the late commit the same cutoff is fine: signed at it is valid.
+	require.NoError(t, octogit.ResetHardTo(ctx, dir, atCutoff))
+	require.NoError(t, octogit.RevokeKey(cfg, ref, t0.Add(time.Hour), "rotated"))
+	clean, err := octogit.CommitSignedWith(ctx, cfg, maint.signer, authorAt(t0.Add(3*time.Hour)), "revoke")
+	require.NoError(t, err)
+	_, err = octogit.Verify(ctx, cfg, "", clean)
+	require.NoError(t, err)
+}
+
+func TestVerifyAllowsMaintainerToRevokeItself(t *testing.T) {
+	ctx := context.Background()
+	dir := initTestRepo(t)
+	alice, bob := newTestIdentity(t), newTestIdentity(t)
+	t0 := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	cfg := octogit.Config{Dir: dir}
+
+	require.NoError(t, octogit.AddKey(cfg, octogit.Key{Role: "maintainer", UUID: "alice", Version: 1, Pub: alice.pubLine}))
+	require.NoError(t, octogit.AddKey(cfg, octogit.Key{Role: "maintainer", UUID: "bob", Version: 1, Pub: bob.pubLine}))
+	_, err := octogit.CommitSignedWith(ctx, cfg, alice.signer, authorAt(t0), "init")
+	require.NoError(t, err)
+
+	ref := octogit.KeyRef{Role: "maintainer", UUID: "alice", Version: 1}
+	require.NoError(t, octogit.RevokeKey(cfg, ref, t0.Add(time.Hour), "leaving"))
+	_, err = octogit.CommitSignedWith(ctx, cfg, alice.signer, authorAt(t0.Add(2*time.Hour)), "revoke own key")
+	require.NoError(t, err)
+	// Moving the cutoff earlier re-checks history, revocation commit included.
+	require.NoError(t, octogit.RevokeKey(cfg, ref, t0.Add(30*time.Minute), "leaving"))
+	_, err = octogit.CommitSignedWith(ctx, cfg, bob.signer, authorAt(t0.Add(3*time.Hour)), "tighten")
+	require.NoError(t, err)
+
+	_, err = octogit.Verify(ctx, cfg, "", "HEAD")
+	require.NoError(t, err)
+}
+
+func TestVerifySlowClockDoesNotReopenRevokedKey(t *testing.T) {
+	ctx := context.Background()
+	dir := initTestRepo(t)
+	maint, revoked, honest := newTestIdentity(t), newTestIdentity(t), newTestIdentity(t)
+	t0 := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	cfg := octogit.Config{Dir: dir}
+
+	require.NoError(t, octogit.AddKey(cfg, octogit.Key{Role: "maintainer", UUID: "alice", Version: 1, Pub: maint.pubLine}))
+	require.NoError(t, octogit.AddKey(cfg, octogit.Key{Role: "signer", UUID: "old", Version: 1, Pub: revoked.pubLine}))
+	require.NoError(t, octogit.AddKey(cfg, octogit.Key{Role: "signer", UUID: "node", Version: 1, Pub: honest.pubLine}))
+	_, err := octogit.CommitSignedWith(ctx, cfg, maint.signer, authorAt(t0), "init")
+	require.NoError(t, err)
+	require.NoError(t, octogit.RevokeKey(cfg, octogit.KeyRef{Role: "signer", UUID: "old", Version: 1}, t0.Add(time.Hour), "stolen"))
+	_, err = octogit.CommitSignedWith(ctx, cfg, maint.signer, authorAt(t0.Add(time.Hour)), "revoke")
+	require.NoError(t, err)
+
+	writeFile(t, dir, "settings/a", "slow clock\n")
+	slow, err := octogit.CommitSignedWith(ctx, cfg, honest.signer, authorAt(t0.Add(50*time.Minute)), "slow clock")
+	require.NoError(t, err)
+	res, err := octogit.Verify(ctx, cfg, "", slow)
+	require.NoError(t, err)
+
+	writeFile(t, dir, "settings/a", "evil\n")
+	evil, err := octogit.CommitSignedWith(ctx, cfg, revoked.signer, authorAt(t0.Add(55*time.Minute)), "backdated")
+	require.NoError(t, err)
+
+	_, err = octogit.Verify(ctx, cfg, "", evil)
+	require.ErrorIs(t, err, octogit.ErrRevokedSigner)
+	pinned := cfg
+	pinned.Pin = res.Pin
+	_, err = octogit.Verify(ctx, pinned, slow, evil)
+	require.ErrorIs(t, err, octogit.ErrRevokedSigner)
+}

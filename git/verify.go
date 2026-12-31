@@ -7,10 +7,12 @@ import (
 	"crypto/sha512"
 	"encoding/base64"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	git "github.com/go-git/go-git/v6"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -55,8 +57,11 @@ func Verify(ctx context.Context, cfg Config, oldRev, newRev string) (Result, err
 	storePaths := []string{signingSub, prefixPath(cfg.Prefix, aclFile)}
 
 	var activeKeys Keys
-	var parentTime time.Time
+	// latest is the newest committer time on the chain so far: a commit with a
+	// slow clock must not reopen the window of a revoked key.
+	var latest time.Time
 	var chain []gitCommitInfo
+	var history []gitCommitInfo
 	var lastVerified Commit
 
 	if isZeroRev(oldRev) {
@@ -96,8 +101,9 @@ func Verify(ctx context.Context, cfg Config, oldRev, newRev string) (Result, err
 			return Result{}, fmt.Errorf("commit 0 (%s): %w", c0.sha, err)
 		}
 		activeKeys = keys0
-		parentTime = verified0.CommitterTime
+		latest = verified0.CommitterTime
 		lastVerified = verified0
+		history = append(history, c0)
 		chain = chain[1:]
 	} else {
 		if cfg.Pin == "" {
@@ -127,9 +133,18 @@ func Verify(ctx context.Context, cfg Config, oldRev, newRev string) (Result, err
 		if err != nil {
 			return Result{}, err
 		}
-		parentTime, err = parseCommitterTime(oldInfo.raw)
+		history, err = firstParentChain(ctx, repo, "", oldRev)
 		if err != nil {
 			return Result{}, err
+		}
+		for _, h := range history {
+			at, err := parseCommitterTime(h.raw)
+			if err != nil {
+				return Result{}, fmt.Errorf("commit %s: %w", h.sha, err)
+			}
+			if at.After(latest) {
+				latest = at
+			}
 		}
 
 		chain, err = firstParentChain(ctx, repo, oldRev, newRev)
@@ -162,7 +177,7 @@ func Verify(ctx context.Context, cfg Config, oldRev, newRev string) (Result, err
 		}
 
 		if touchesStore {
-			verified, err := verifyCommitAgainstKeys(cfg, c, mergeKeys(activeKeys, cfg.Inherited), parentTime, true)
+			verified, err := verifyCommitAgainstKeys(cfg, c, mergeKeys(activeKeys, cfg.Inherited), latest, true)
 			if err != nil {
 				return Result{}, fmt.Errorf("store edit %s: %w", c.sha, err)
 			}
@@ -183,22 +198,32 @@ func Verify(ctx context.Context, cfg Config, oldRev, newRev string) (Result, err
 			if err != nil {
 				return Result{}, err
 			}
+			err = checkRevokedHistory(repo, signingSub, storePaths, history, activeKeys, nextKeys)
+			if err != nil {
+				return Result{}, fmt.Errorf("revocation in %s: %w", c.sha, err)
+			}
 			if !hasActiveMaintainer(mergeKeys(nextKeys, cfg.Inherited), verified.CommitterTime) {
 				return Result{}, fmt.Errorf("%w: commit %s leaves no active maintainer", ErrNoKeys, c.sha)
 			}
 
 			activeKeys = nextKeys
-			parentTime = verified.CommitterTime
+			if verified.CommitterTime.After(latest) {
+				latest = verified.CommitterTime
+			}
 			lastVerified = verified
+			history = append(history, c)
 			continue
 		}
 
-		verified, err := verifyCommitAgainstKeys(cfg, c, mergeKeys(activeKeys, cfg.Inherited), parentTime, false)
+		verified, err := verifyCommitAgainstKeys(cfg, c, mergeKeys(activeKeys, cfg.Inherited), latest, false)
 		if err != nil {
 			return Result{}, fmt.Errorf("commit %s: %w", c.sha, err)
 		}
-		parentTime = verified.CommitterTime
+		if verified.CommitterTime.After(latest) {
+			latest = verified.CommitterTime
+		}
 		lastVerified = verified
+		history = append(history, c)
 	}
 
 	finalPin, err := treeHashAt(repo, lastVerified.SHA, signingSub)
@@ -294,7 +319,7 @@ func FirstRevoke(ctx context.Context, cfg Config, rev string, fingerprint string
 	return time.Time{}, fmt.Errorf("%w: no prior revocation commit found for %s in %s", ErrInvalidRevocation, fingerprint, rev)
 }
 
-func verifyCommitAgainstKeys(cfg Config, info gitCommitInfo, keys Keys, parentTime time.Time, storeEdit bool) (Commit, error) {
+func verifyCommitAgainstKeys(cfg Config, info gitCommitInfo, keys Keys, latest time.Time, storeEdit bool) (Commit, error) {
 	if len(keys) == 0 {
 		return Commit{}, ErrNoKeys
 	}
@@ -335,9 +360,9 @@ func verifyCommitAgainstKeys(cfg Config, info gitCommitInfo, keys Keys, parentTi
 		if k.Role != want {
 			continue
 		}
-		// Anti-backdating: once a key is expired/revoked at parentTime, no
+		// Anti-backdating: once a key is expired/revoked at latest, no
 		// descendant commit signed by it is valid regardless of claimed time.
-		if k.Revoked(committerTime) || (!parentTime.IsZero() && k.Revoked(parentTime)) {
+		if k.Revoked(committerTime) || (!latest.IsZero() && k.Revoked(latest)) {
 			sawRevoked = true
 			continue
 		}
@@ -390,6 +415,80 @@ func checkMonotonicity(prev Keys, next Keys, sha string) error {
 				return fmt.Errorf("%w: key %s/%s/%d expiry moved forward at %s", ErrInvalidRevocation, pk.Role, pk.UUID, pk.Version, sha)
 			}
 		}
+	}
+
+	return nil
+}
+
+// checkRevokedHistory rejects a store edit whose new cutoffs fall before a
+// commit the revoked key already signed. A commit revoking its own signer is
+// exempt: it is what introduced the cutoff.
+func checkRevokedHistory(repo *git.Repository, signingSub string, storePaths []string, history []gitCommitInfo, prev Keys, next Keys) error {
+	prevExpiry := make(map[KeyRef]time.Time, len(prev))
+	for _, k := range prev {
+		prevExpiry[k.Ref()] = k.Expiry
+	}
+	revoked := map[string]bool{}
+	for _, k := range next {
+		if !k.Expiry.IsZero() && !k.Expiry.Equal(prevExpiry[k.Ref()]) {
+			revoked[k.Fingerprint] = true
+		}
+	}
+	if len(revoked) == 0 {
+		return nil
+	}
+
+	for _, c := range history {
+		pubKey, at, err := verifyRawCommitSignature(c.raw)
+		if err != nil {
+			return fmt.Errorf("commit %s: %w", c.sha, err)
+		}
+		fp := ssh.FingerprintSHA256(pubKey)
+		if !revoked[fp] {
+			continue
+		}
+		storeEdit, err := commitTouchesPaths(repo, c.sha, storePaths)
+		if err != nil {
+			return err
+		}
+		role := "signer"
+		if storeEdit {
+			role = "maintainer"
+		}
+
+		var cutoff time.Time
+		valid := false
+		for _, k := range next {
+			if k.Fingerprint != fp || k.Role != role {
+				continue
+			}
+			if k.Expiry.IsZero() || !at.After(k.Expiry) {
+				valid = true
+				break
+			}
+			cutoff = k.Expiry
+		}
+		if valid || cutoff.IsZero() {
+			continue
+		}
+
+		if storeEdit {
+			files, err := readTreeFiles(repo, c.sha, signingSub)
+			if err != nil {
+				return err
+			}
+			own, err := parseSigningFiles(files)
+			if err != nil {
+				return err
+			}
+			if slices.ContainsFunc(own, func(k Key) bool {
+				return k.Fingerprint == fp && k.Role == role && k.Revoked(at)
+			}) {
+				continue
+			}
+		}
+
+		return fmt.Errorf("%w: commit %s was signed by %s at %s, after the cutoff %s", ErrRevokedSigner, c.sha, fp, at.Format(time.RFC3339), cutoff.Format(time.RFC3339))
 	}
 
 	return nil
