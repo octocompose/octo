@@ -216,6 +216,42 @@ func TestCommitPathsSignedLeavesOtherEditsAlone(t *testing.T) {
 	}
 }
 
+func TestChangedFiles(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(t.TempDir(), "gitconfig"))
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	dir := t.TempDir()
+	require.NoError(t, octogit.Init(dir))
+	key, _ := newTestKeyPair(t)
+	setRepoUserConfig(t, dir, key)
+	for _, name := range []string{"same", "edited", "staged", "gone", "ignored-but-tracked"} {
+		writeFile(t, dir, name, "one\n")
+	}
+	require.NoError(t, octogit.StageAll(ctx, dir))
+	_, err := octogit.CommitSigned(ctx, dir, "init")
+	require.NoError(t, err)
+
+	changed, err := octogit.ChangedFiles(ctx, dir)
+	require.NoError(t, err)
+	require.Empty(t, changed)
+
+	writeFile(t, dir, ".git/info/exclude", "ignored*\n")
+	writeFile(t, dir, "edited", "two\n")
+	writeFile(t, dir, "ignored-but-tracked", "two\n")
+	writeFile(t, dir, "ignored", "x\n")
+	writeFile(t, dir, "sub/new", "x\n")
+	writeFile(t, dir, "staged", "two\n")
+	require.NoError(t, octogit.Stage(ctx, dir, "staged"))
+	require.NoError(t, os.Remove(filepath.Join(dir, "gone")))
+	before := runGitRaw(t, dir, "status", "--porcelain")
+
+	changed, err = octogit.ChangedFiles(ctx, dir)
+	require.NoError(t, err)
+	require.Equal(t, []string{"edited", "gone", "ignored-but-tracked", "staged", "sub/new"}, changed)
+	require.Equal(t, before, runGitRaw(t, dir, "status", "--porcelain"))
+}
+
 func runGitRaw(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	out, err := exec.CommandContext(context.Background(), "git", append([]string{"-C", dir}, args...)...).Output()

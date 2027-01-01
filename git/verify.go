@@ -240,6 +240,74 @@ func Verify(ctx context.Context, cfg Config, oldRev, newRev string) (Result, err
 	}, nil
 }
 
+// VerifyCommit checks rev alone, against the keys of its first parent (its own
+// for a first commit). It says nothing about the history before; Verify does.
+func VerifyCommit(ctx context.Context, cfg Config, rev string) (Commit, error) {
+	release, err := lockRepo(ctx, cfg.Dir, true)
+	if err != nil {
+		return Commit{}, err
+	}
+	defer func() { _ = release() }()
+
+	repo, err := openRepo(cfg.Dir)
+	if err != nil {
+		return Commit{}, err
+	}
+	info, err := readCommitInfo(repo, rev)
+	if err != nil {
+		return Commit{}, err
+	}
+
+	signingSub := prefixPath(cfg.Prefix, cfg.signingDirName())
+	files, err := readTreeFiles(repo, info.sha, signingSub)
+	if err != nil {
+		return Commit{}, err
+	}
+	next, err := parseSigningFiles(files)
+	if err != nil {
+		return Commit{}, fmt.Errorf("commit %s: %w", info.sha, err)
+	}
+	if len(next) == 0 {
+		return Commit{}, fmt.Errorf("%w: commit %s", ErrNoKeys, info.sha)
+	}
+
+	keys := next
+	storeEdit := true
+	if len(info.parents) > 0 {
+		files, err = readTreeFiles(repo, info.parents[0], signingSub)
+		if err != nil {
+			return Commit{}, fmt.Errorf("reading the parent of commit %s: %w", info.sha, err)
+		}
+		keys, err = parseSigningFiles(files)
+		if err != nil {
+			return Commit{}, fmt.Errorf("commit %s: %w", info.parents[0], err)
+		}
+		storeEdit, err = commitTouchesPaths(repo, info.sha, []string{signingSub, prefixPath(cfg.Prefix, aclFile)})
+		if err != nil {
+			return Commit{}, err
+		}
+		if len(keys) == 0 {
+			return Commit{}, fmt.Errorf("%w: commit %s", ErrNoKeys, info.parents[0])
+		}
+	}
+
+	verified, err := verifyCommitAgainstKeys(cfg, info, mergeKeys(keys, cfg.Inherited), time.Time{}, storeEdit)
+	if err != nil {
+		return Commit{}, fmt.Errorf("commit %s: %w", info.sha, err)
+	}
+	if storeEdit {
+		err = checkMonotonicity(keys, next, info.sha)
+		if err != nil {
+			return Commit{}, err
+		}
+		if !hasActiveMaintainer(mergeKeys(next, cfg.Inherited), verified.CommitterTime) {
+			return Commit{}, fmt.Errorf("%w: commit %s leaves no active maintainer", ErrNoKeys, info.sha)
+		}
+	}
+
+	return verified, nil
+}
+
 // VerifySignature checks only the SSH commit signature of rev without consulting signing/.
 func VerifySignature(ctx context.Context, cfg Config, rev string) (Commit, error) {
 	err := ctx.Err()

@@ -232,6 +232,43 @@ func IndexDiffersFromHead(ctx context.Context, dir string) (bool, error) {
 	return false, nil
 }
 
+// ChangedFiles lists the files in the working tree at dir that differ from
+// HEAD, staged, unstaged and untracked ones, without untracked ignored files.
+func ChangedFiles(ctx context.Context, dir string) ([]string, error) {
+	release, err := lockRepo(ctx, dir, true)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = release() }()
+
+	repo, err := openRepo(dir)
+	if err != nil {
+		return nil, err
+	}
+	wt, err := repo.Worktree()
+	if err != nil {
+		return nil, fmt.Errorf("opening worktree %s: %w", dir, err)
+	}
+	err = loadUserExcludes(repo, wt)
+	if err != nil {
+		return nil, err
+	}
+	status, err := wt.Status()
+	if err != nil {
+		return nil, fmt.Errorf("reading status of %s: %w", dir, err)
+	}
+
+	var out []string
+	for name, fs := range status {
+		if fs.Staging != git.Unmodified || fs.Worktree != git.Unmodified {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+
+	return out, nil
+}
+
 // commitTree resolves rev to its root tree.
 func commitTree(repo *git.Repository, rev string) (*object.Tree, error) {
 	c, err := resolveCommit(repo, rev)

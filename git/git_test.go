@@ -1148,3 +1148,46 @@ func TestVerifySlowClockDoesNotReopenRevokedKey(t *testing.T) {
 	_, err = octogit.Verify(ctx, pinned, slow, evil)
 	require.ErrorIs(t, err, octogit.ErrRevokedSigner)
 }
+
+func TestVerifyCommitChecksOneCommit(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(t.TempDir(), "gitconfig"))
+	dir := t.TempDir()
+	require.NoError(t, octogit.Init(dir))
+	cfg := octogit.Config{Dir: dir}
+	addKey := func(role string, id string, pub ssh.PublicKey) {
+		writeFile(t, dir, "signing/"+role+"/"+id+"/1/key.pub", string(ssh.MarshalAuthorizedKey(pub)))
+	}
+	const ownerID, signerID, strangerID = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333"
+
+	ownerPath, owner := newTestKeyPair(t)
+	signerPath, signer := newTestKeyPair(t)
+	strangerPath, stranger := newTestKeyPair(t)
+	commit := func(key string) error {
+		setRepoUserConfig(t, dir, key)
+		require.NoError(t, octogit.StageAll(ctx, dir))
+		_, err := octogit.CommitSigned(ctx, dir, "commit")
+		require.NoError(t, err)
+		_, err = octogit.VerifyCommit(ctx, cfg, "HEAD")
+		return err
+	}
+
+	addKey("maintainer", ownerID, owner.PublicKey())
+	addKey("signer", signerID, signer.PublicKey())
+	require.NoError(t, commit(ownerPath), "first commit")
+
+	writeFile(t, dir, "a", "1")
+	require.NoError(t, commit(signerPath))
+	writeFile(t, dir, "a", "2")
+	require.ErrorIs(t, commit(ownerPath), octogit.ErrUnauthorizedCommit)
+	writeFile(t, dir, "a", "3")
+	require.ErrorIs(t, commit(strangerPath), octogit.ErrUntrustedSigner)
+
+	addKey("maintainer", strangerID, stranger.PublicKey())
+	require.ErrorIs(t, commit(signerPath), octogit.ErrUnauthorizedStoreEdit)
+	require.NoError(t, os.RemoveAll(filepath.Join(dir, "signing", "signer")))
+	require.ErrorIs(t, commit(ownerPath), octogit.ErrInvalidRevocation, "a key is revoked, not removed")
+	require.NoError(t, os.RemoveAll(filepath.Join(dir, "signing")))
+	require.ErrorIs(t, commit(ownerPath), octogit.ErrNoKeys)
+}
