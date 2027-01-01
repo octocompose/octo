@@ -515,3 +515,23 @@ func forceSSHFormat(repo *git.Repository) error {
 	}
 	return nil
 }
+
+// SetSigningKey writes user.signingkey to the local config of the repository
+// at dir, where it wins over the global one. Unknown config sections are
+// preserved.
+func SetSigningKey(dir string, key string) error {
+	repo, err := openRepo(dir)
+	if err != nil {
+		return err
+	}
+	cfg, err := repo.Config()
+	if err != nil {
+		return fmt.Errorf("reading local config: %w", err)
+	}
+	cfg.User.SigningKey = key
+	err = repo.SetConfig(cfg)
+	if err != nil {
+		return fmt.Errorf("writing user.signingkey to local config: %w", err)
+	}
+	return nil
+}

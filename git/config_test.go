@@ -190,3 +190,34 @@ func TestSignerFingerprintFallsBackToPublicKey(t *testing.T) {
 		require.Contains(t, err.Error(), "loading private key")
 	})
 }
+
+func TestSetSigningKey(t *testing.T) {
+	home := isolateConfigEnv(t)
+	writeConfig(t, filepath.Join(home, ".gitconfig"), "[user]\n\tname = Jane\n\tsigningKey = ABCD1234\n[gpg]\n\tformat = openpgp\n")
+
+	dir := t.TempDir()
+	require.NoError(t, octogit.Init(dir))
+	appendRepoConfig(t, dir, "[custom]\n\tkeep = yes\n")
+	require.NoError(t, octogit.SetSigningKey(dir, "~/.ssh/id_ed25519"))
+
+	for key, want := range map[string]string{
+		"user.signingkey": "~/.ssh/id_ed25519",
+		"user.name":       "Jane",
+		"gpg.format":      "ssh",
+	} {
+		got, err := octogit.ConfigValue(dir, key)
+		require.NoError(t, err)
+		require.Equal(t, want, got, key)
+	}
+
+	global, err := octogit.ConfigValue("", "user.signingkey")
+	require.NoError(t, err)
+	require.Equal(t, "ABCD1234", global, "the global key stays")
+
+	data, err := os.ReadFile(filepath.Join(dir, ".git", "config"))
+	require.NoError(t, err)
+	require.Contains(t, string(data), "keep = yes")
+	require.NotContains(t, string(data), "Jane", "global values are not copied into the local config")
+
+	require.Error(t, octogit.SetSigningKey(t.TempDir(), "x"), "not a repository")
+}
